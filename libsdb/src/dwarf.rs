@@ -1,6 +1,7 @@
 use crate::dwarf_constants::{DwAt, DwEhPe, DwForm, DwLne, DwLns, DwTag};
 use crate::elf::Elf;
 use crate::language::SourceLanguage;
+use crate::process::{Process, Registers};
 use crate::{address::FileAddress, cursor::Cursor};
 use anyhow::{Context, Result, anyhow};
 use nix::NixPath;
@@ -289,6 +290,7 @@ struct FrameDescriptionEntry<'e> {
     instruction_bytes: &'e [u8],
 }
 
+#[derive(Clone, Copy)]
 enum CallFrameInformationRule {
     Undefined,
     Same,
@@ -302,8 +304,8 @@ struct CfaRegisterRule {
     offset: i64,
 }
 
-struct UnwindContext<'elf, 'bytes> {
-    cursor: Cursor<'bytes>,
+struct UnwindContext<'elf> {
+    cursor: Cursor<'elf>,
     ///  The file address of the instruction to which a line of the table applies
     location: FileAddress<'elf>,
     /// The rule for computing the CFA.
@@ -2313,6 +2315,52 @@ impl CallFrameInformation {
         self.cie_cache.borrow_mut().insert(offset, Rc::clone(&cie));
         Ok(cie)
     }
+
+    /// Unwinds one frame. `pc` is a file address so we know which ELF it
+    /// belongs to (needed for shared libraries later). Fills in the CFA on
+    /// `regs` and returns the register set for the caller's frame.
+    fn unwind<'elf>(
+        &self,
+        proc: &Process,
+        pc: FileAddress<'elf>,
+        regs: &mut Registers,
+    ) -> Result<Registers> {
+        let elf = pc.elf_handle;
+        let fde_start = self
+            .eh_hdr
+            .fde_offset_for_pc(pc.elf_handle, pc)?
+            .ok_or(anyhow!("Failed to get fde_start"))?;
+        let eh_frame_name_c_str =
+            CStr::from_bytes_with_nul(b".eh_frame\0").expect("Null string not found");
+        let eh_frame_start = elf
+            .get_section_start_address(eh_frame_name_c_str)
+            .ok_or(anyhow!("Failed to get start of .eh_frame"))?
+            .address;
+        let eh_frame_bytes = elf
+            .get_section_content_by_name(eh_frame_name_c_str)
+            .ok_or(anyhow!("Failed to get the .eh_frame section"))?;
+        let mut cursor = Cursor::new(&eh_frame_bytes[(fde_start - eh_frame_start)..]);
+        let fde = parse_fde(self, elf, &mut cursor)?;
+        if pc < fde.initial_location || pc >= (fde.initial_location + fde.address_range as usize) {
+            return Err(anyhow!("No unwind information at PC"));
+        }
+        let mut context =
+            UnwindContext::new(elf, Cursor::new(fde.cie.instructions(&eh_frame_bytes)));
+        while !context.cursor.is_at_end() {
+            execute_cfi_instruction(elf, &fde, &mut context, pc)?;
+        }
+        // After the loop terminates, ctx.register_rules will store the current set
+        // of register rules, so we copy it into the ctx.cie_register_rules field to save
+        // the register rules for later
+        context.cie_register_rules = context.register_rules.clone();
+        context.cursor = Cursor::new(fde.instruction_bytes);
+        context.location = fde.initial_location;
+
+        while !context.cursor.is_at_end() && context.location <= pc {
+            execute_cfi_instruction(elf, &fde, &mut context, pc)?;
+        }
+        execute_unwind_rules(&context, regs, proc)
+    }
 }
 
 /// Parses an FDE from `.eh_frame`. The cursor must span the whole `.eh_frame`
@@ -2485,6 +2533,43 @@ fn eh_frame_pointer_encoding_size(encoding: u8) -> Result<usize> {
         DwEhPe::Udata8 => Ok(8),
         _ => Err(anyhow!("Invalid pointer encoding")),
     }
+}
+
+impl<'elf> UnwindContext<'elf> {
+    fn new(elf: &'elf Elf, cursor: Cursor<'elf>) -> Self {
+        UnwindContext {
+            cursor,
+            location: FileAddress {
+                elf_handle: elf,
+                address: 0,
+            },
+            cfa_rule: CfaRegisterRule { reg: 0, offset: 0 },
+            register_rules: HashMap::new(),
+            cie_register_rules: HashMap::new(),
+            register_rule_stack: Vec::new(),
+        }
+    }
+}
+
+/// Executes the single CFI instruction at the context's cursor and updates
+/// the unwind context.
+fn execute_cfi_instruction<'elf>(
+    elf: &'elf Elf,
+    fde: &FrameDescriptionEntry<'elf>,
+    ctx: &mut UnwindContext<'elf>,
+    pc: FileAddress<'elf>,
+) -> Result<()> {
+    todo!()
+}
+
+/// Applies the unwind rules in `ctx` to `old_regs` and returns the register
+/// set for the caller's frame.
+fn execute_unwind_rules(
+    ctx: &UnwindContext<'_>,
+    old_regs: &mut Registers,
+    proc: &Process,
+) -> Result<Registers> {
+    todo!()
 }
 
 /// Entry points for the harnesses in `fuzz/`. They return only a count so

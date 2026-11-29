@@ -1441,6 +1441,7 @@ pub enum StopPointMode {
     Execute,
 }
 
+#[derive(Clone)]
 pub struct Registers {
     data: user,
     undefined: Vec<usize>,
