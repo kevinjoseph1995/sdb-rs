@@ -11,7 +11,10 @@ use libsdb::{
     Pid,
     address::VirtAddress,
     pipe_channel::{ChannelPort, create_pipe_channel},
-    process::{Process, ProcessState, get_process_state, process_with_pid_exists},
+    process::{
+        Process, ProcessState, RegisterCommitStatus::CommitToInferior, get_process_state,
+        process_with_pid_exists,
+    },
     register_info::{self, RegisterValue},
 };
 /////////////////////////////////////////
@@ -165,6 +168,7 @@ fn test_register_write() {
         .write_register_value(
             register_info::RegisterId::rsi,
             RegisterValue::U64(0xdeadbeef),
+            CommitToInferior,
         )
         .expect("Failed to write rsi register value");
     target_process
@@ -187,6 +191,7 @@ fn test_register_write() {
         .write_register_value(
             register_info::RegisterId::mm(0),
             RegisterValue::U64(0xba5eba11),
+            CommitToInferior,
         )
         .expect("Failed to write mm0 register value");
     target_process
@@ -206,7 +211,11 @@ fn test_register_write() {
     );
 
     target_process
-        .write_register_value(register_info::RegisterId::xmm(0), RegisterValue::F64(42.24))
+        .write_register_value(
+            register_info::RegisterId::xmm(0),
+            RegisterValue::F64(42.24),
+            CommitToInferior,
+        )
         .expect("Failed to write mm0 register value");
     target_process
         .resume_process()
@@ -233,6 +242,7 @@ fn test_register_write() {
                 }
                 long_double_value
             }),
+            CommitToInferior,
         )
         .expect("Failed to write st0 register value");
 
@@ -240,12 +250,14 @@ fn test_register_write() {
         .write_register_value(
             register_info::RegisterId::fsw,
             RegisterValue::U16(0b0011100000000000),
+            CommitToInferior,
         )
         .expect("Failed to write st0 register value");
     target_process
         .write_register_value(
             register_info::RegisterId::ftw,
             RegisterValue::U16(0b0011111111111111),
+            CommitToInferior,
         )
         .expect("Failed to write st0 register value");
     target_process

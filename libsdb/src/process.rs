@@ -33,8 +33,10 @@ use syscalls::Sysno;
 /////////////////////////////////////////
 use crate::address::VirtAddress;
 use crate::pipe_channel;
+use crate::process::RegisterCommitStatus::CommitToInferior;
 use crate::register_info;
 use crate::register_info::RegisterFormat;
+use crate::register_info::RegisterId;
 use crate::register_info::RegisterInfo;
 use crate::register_info::RegisterType;
 use crate::register_info::RegisterValue;
@@ -137,6 +139,15 @@ pub struct Process {
     pub breakpoint_sites: Vec<BreakpointSite>,
     pub watchpoints: Vec<Watchpoint>,
     pub target_state: Weak<TargetState>,
+}
+
+/// Debug registers that are read and written through ptrace. DR4 and DR5 are
+/// obsolete aliases for DR6 and DR7, and the kernel rejects writes to them.
+const DEBUG_REGISTER_INDICES: [usize; 6] = [0, 1, 2, 3, 6, 7];
+
+/// Offset of debug register `index` in `libc::user`.
+fn debug_register_offset(index: usize) -> usize {
+    std::mem::offset_of!(libc::user, u_debugreg) + index * std::mem::size_of::<u64>()
 }
 
 impl Process {
@@ -270,6 +281,7 @@ impl Process {
         self.write_register_value(
             register_info::RegisterId::rip,
             RegisterValue::U64(address as u64),
+            CommitToInferior,
         )
         .context("Failed to set program counter (PC) register")?;
         Ok(())
@@ -696,10 +708,22 @@ impl Process {
         Ok(())
     }
 
+    pub fn flush_registers(&self) -> Result<()> {
+        self.write_fprs(&self.registers.data.i387)
+            .context("Failed to write floating point registers")?;
+        self.write_gprs(&self.registers.data.regs)?;
+        for i in DEBUG_REGISTER_INDICES {
+            self.poke_user_data(debug_register_offset(i), self.registers.data.u_debugreg[i])
+                .with_context(|| format!("Failed to write debug register {i}"))?;
+        }
+        Ok(())
+    }
+
     pub fn write_register_value(
         &mut self,
         register_id: register_info::RegisterId,
         value: RegisterValue,
+        commit: RegisterCommitStatus,
     ) -> Result<()> {
         assert!(
             self.is_attached,
@@ -708,6 +732,9 @@ impl Process {
         let register_info = register_info::get_register_info(register_id)
             .ok_or_else(|| anyhow!("Failed to get register info for {:?}", register_id))?;
         self.registers.set_register_value(register_info, value)?;
+        if commit == RegisterCommitStatus::NoCommit {
+            return Ok(());
+        }
         if register_info.reg_type == RegisterType::FloatingPoint {
             // Floating point registers are written as a whole struct.
             self.write_fprs(&self.registers.data.i387)
@@ -828,19 +855,12 @@ impl Process {
         self.registers.data.i387 =
             nix::sys::ptrace::getregset::<nix::sys::ptrace::regset::NT_PRFPREG>(self.pid)
                 .context("Failed to read floating point registers")?;
-        for debug_register_index in 0..8usize {
-            let offset = register_info::get_register_info(register_info::RegisterId::dr(
-                debug_register_index as u32,
-            ))
-            .ok_or(anyhow!(
-                "Failed to get debug register info for index {}",
-                debug_register_index
-            ))?
-            .offset;
-            self.registers.data.u_debugreg[debug_register_index] =
-                nix::sys::ptrace::read_user(self.pid, offset as *mut std::ffi::c_void).context(
-                    format!("Failed to read debug register {}", debug_register_index),
-                )? as u64;
+        for i in DEBUG_REGISTER_INDICES {
+            let offset = debug_register_offset(i);
+            self.registers.data.u_debugreg[i] =
+                nix::sys::ptrace::read_user(self.pid, offset as *mut std::ffi::c_void)
+                    .with_context(|| format!("Failed to read debug register {i}"))?
+                    as u64;
         }
         Ok(())
     }
@@ -867,13 +887,14 @@ impl Process {
 
     // Maybe unused
     #[allow(dead_code)]
-    fn write_gprs(&self, gprs: &libc::user_regs_struct) {
+    fn write_gprs(&self, gprs: &libc::user_regs_struct) -> Result<()> {
         assert!(
             self.is_attached,
             "Process must be attached to write floating point registers"
         );
         nix::sys::ptrace::setregs(self.pid, gprs.clone())
-            .expect("Failed to write general purpose registers");
+            .context("Failed to write general purpose registers")?;
+        Ok(())
     }
 
     pub fn create_watchpoint<'a>(
@@ -1092,8 +1113,12 @@ impl Process {
 
         // Step 2: Write the desired address to the correct DR register.
         let debug_register_id = register_info::RegisterId::dr(free_register_index as u32);
-        self.write_register_value(debug_register_id, RegisterValue::U64(address.get() as u64))
-            .context("Failed to write debug register value")?;
+        self.write_register_value(
+            debug_register_id,
+            RegisterValue::U64(address.get() as u64),
+            CommitToInferior,
+        )
+        .context("Failed to write debug register value")?;
 
         // Step 3: Encode the stop point mode and size into the form expected by the control register.
         let mode_flag = Self::encode_mode_flag(mode);
@@ -1105,8 +1130,12 @@ impl Process {
                          (0b1111u64 << (free_register_index * 4 + 16)); // Clear the mode and byte bits
         let masked = control & !clear_mask; // Clear the bits for the free register and mode bits
         let masked = masked | enable_bit | mode_bits | size_bits; // Set the bits for the free register and mode bits
-        self.write_register_value(register_info::RegisterId::dr(7), RegisterValue::U64(masked))
-            .context("Failed to write control register value")?;
+        self.write_register_value(
+            register_info::RegisterId::dr(7),
+            RegisterValue::U64(masked),
+            CommitToInferior,
+        )
+        .context("Failed to write control register value")?;
         // Step 4: Return the index of the debug register used for the stop point.
         Ok(free_register_index)
     }
@@ -1136,8 +1165,12 @@ impl Process {
         let clear_mask = 0b11u64 << (index * 2) |// Clear the bits for the specified debug register 
                             0b1111u64 << (index * 4 + 16); // Clear the mode and byte size bits
         let masked = control & !clear_mask; // Clear the bits for the specified debug register and mode bits
-        self.write_register_value(register_info::RegisterId::dr(7), RegisterValue::U64(masked))
-            .context("Failed to clear hardware stop point")?;
+        self.write_register_value(
+            register_info::RegisterId::dr(7),
+            RegisterValue::U64(masked),
+            CommitToInferior,
+        )
+        .context("Failed to clear hardware stop point")?;
         Ok(())
     }
 
@@ -1410,6 +1443,14 @@ pub enum StopPointMode {
 
 pub struct Registers {
     data: user,
+    undefined: Vec<usize>,
+    cfa: Option<VirtAddress>,
+}
+
+#[derive(PartialEq)]
+pub enum RegisterCommitStatus {
+    CommitToInferior,
+    NoCommit,
 }
 
 impl Registers {
@@ -1418,7 +1459,28 @@ impl Registers {
             // Safety: This is safe because we are initializing the `user` struct to zero.
             // The `user` struct is used to hold the registers and is expected to be zeroed out before use.
             data: { unsafe { std::mem::zeroed::<libc::user>() } },
+            cfa: None,
+            undefined: Vec::new(),
         }
+    }
+
+    fn is_undefined(&self, id: RegisterId) -> bool {
+        let info = register_info::get_register_info(id)
+            .ok_or(anyhow!("Unexpected register id"))
+            .unwrap();
+        let canonical_offset = info.offset >> 1;
+        self.undefined
+            .iter()
+            .find(|ele| **ele == canonical_offset)
+            .is_some()
+    }
+
+    fn undefine(&mut self, id: RegisterId) {
+        let info = register_info::get_register_info(id)
+            .ok_or(anyhow!("Unexpected register id"))
+            .unwrap();
+        let canonical_offset = info.offset >> 1;
+        self.undefined.push(canonical_offset);
     }
 
     fn set_register_value(
@@ -1449,6 +1511,9 @@ impl Registers {
     pub fn get_register_value(&self, id: register_info::RegisterId) -> Result<RegisterValue> {
         let info = register_info::get_register_info(id)
             .ok_or_else(|| anyhow!("unknown register {:?}", id))?;
+        if self.is_undefined(info.id) {
+            return Err(anyhow!("Register is undefined"));
+        }
         let off = info.offset as usize;
 
         // ↓ one-liner to avoid writing the same call 9×

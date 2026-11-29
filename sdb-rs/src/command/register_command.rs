@@ -80,7 +80,11 @@ impl RegisterCommandCategory {
             }
         };
         let register_value = RegisterValue::parse(&args[1], register_info)?;
-        process.write_register_value(register_info.id, register_value)
+        process.write_register_value(
+            register_info.id,
+            register_value,
+            libsdb::process::RegisterCommitStatus::CommitToInferior,
+        )
     }
 }
 

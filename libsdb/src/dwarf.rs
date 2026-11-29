@@ -289,6 +289,38 @@ struct FrameDescriptionEntry<'e> {
     instruction_bytes: &'e [u8],
 }
 
+enum CallFrameInformationRule {
+    Undefined,
+    Same,
+    Offset(i64),
+    ValOffset(i64),
+    Register(u32),
+}
+
+struct CfaRegisterRule {
+    reg: u32,
+    offset: i64,
+}
+
+struct UnwindContext<'elf, 'bytes> {
+    cursor: Cursor<'bytes>,
+    ///  The file address of the instruction to which a line of the table applies
+    location: FileAddress<'elf>,
+    /// The rule for computing the CFA.
+    cfa_rule: CfaRegisterRule,
+    /// The set of rules for restoring registers.
+    register_rules: HashMap<u32, CallFrameInformationRule>,
+    /// The set of rules for restoring registers that results
+    /// from running only the instructions in the initial_instructions field of
+    /// the linked CIE for this FDE. We need this to support an instruction that
+    /// resets the register_rules field back to this state.
+    cie_register_rules: HashMap<u32, CallFrameInformationRule>,
+    ///  A stack of register and CFA rules that can be pushed
+    /// to and popped from. We need this because certain instructions can save
+    /// and restore the register_rules field using stack operations.
+    register_rule_stack: Vec<(HashMap<u32, CallFrameInformationRule>, CfaRegisterRule)>,
+}
+
 // ===================================================================
 
 // --- Dwarf ---
