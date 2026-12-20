@@ -261,6 +261,34 @@ struct EhHdr {
 
 /// Call frame information, stored owned inside `Dwarf`. Methods take the
 /// `&Elf` (or section bytes) they need as a parameter.
+///
+/// # The abstract unwind table
+///
+/// Conceptually, the CFI describes a table with one row per code address
+/// range and one column per thing needed to unwind from that address:
+///
+/// | location | CFA        | rbx      | rbp      | ... | return address |
+/// |----------|------------|----------|----------|-----|----------------|
+/// | 0x1000   | rsp + 8    | same     | same     | ... | CFA - 8        |
+/// | 0x1001   | rsp + 16   | same     | CFA - 16 | ... | CFA - 8        |
+/// | 0x1004   | rbp + 16   | same     | CFA - 16 | ... | CFA - 8        |
+///
+/// The CFA column says how to compute the frame's CFA. Every other column
+/// says how to recover that register's value in the caller: the same value,
+/// a slot in memory relative to the CFA, or another register. Given a `pc`,
+/// the row to use is the last one whose location is at or before it.
+///
+/// The table is never stored. A full table for every instruction would be
+/// huge, and consecutive rows differ by only a rule or two. Instead, `.eh_frame`
+/// holds a small instruction program for each function (the FDE), plus shared
+/// defaults (the CIE). To get the row for a `pc`, `unwind` runs that program
+/// from the start until the location passes `pc`. The `UnwindContext` is the
+/// machine that runs it, and its `cfa_rule` and `register_rules` are the row
+/// that the program has built up.
+///
+/// `.eh_frame_hdr` is a sorted index from function start address to FDE
+/// offset. It lets us find the right FDE by binary search instead of
+/// scanning `.eh_frame`.
 struct CallFrameInformation {
     eh_hdr: EhHdr,
     /// Parsed CIEs keyed by their offset within `.eh_frame`.
@@ -299,12 +327,30 @@ enum CallFrameInformationRule {
     Register(u32),
 }
 
+/// How to compute the CFA (Canonical Frame Address) for a frame: the value
+/// of DWARF register `reg` plus `offset`. For example, `rsp + 8` right after
+/// a call, or `rbp + 16` once the frame pointer is set up. The CFA is the
+/// stack pointer value in the caller before the call instruction ran.
+/// `Offset` and `ValOffset` register rules are relative to it.
 struct CfaRegisterRule {
+    /// DWARF register number, not the x86-64 hardware register number.
     reg: u32,
     offset: i64,
 }
 
+/// The state of the machine that runs CFI instructions. At any point it
+/// holds one row of the unwind table plus what the instructions need to
+/// modify that row.
+///
+/// `cfa_rule` and `register_rules` are the result. `execute_unwind_rules`
+/// uses them to build the caller's registers. `cursor` and `location` track
+/// progress through the instructions. `cie_register_rules` and
+/// `register_rule_stack` exist only to support the restore and
+/// remember/restore instructions.
 struct UnwindContext<'elf> {
+    /// The CFI instruction stream being executed. It starts over the CIE's
+    /// initial instructions. Once those have run, `unwind` repoints it at the
+    /// FDE's instructions.
     cursor: Cursor<'elf>,
     ///  The file address of the instruction to which a line of the table applies
     location: FileAddress<'elf>,
