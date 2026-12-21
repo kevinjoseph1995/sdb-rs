@@ -2,7 +2,13 @@ use crate::dwarf_constants::{DwAt, DwCfa, DwEhPe, DwForm, DwLne, DwLns, DwTag};
 use crate::elf::Elf;
 use crate::language::SourceLanguage;
 use crate::process::{Process, Registers};
-use crate::{address::FileAddress, cursor::Cursor};
+use crate::register_info::{
+    RegisterId, RegisterValue, get_register_info, get_register_info_by_dwarf_id,
+};
+use crate::{
+    address::{FileAddress, VirtAddress},
+    cursor::Cursor,
+};
 use anyhow::{Context, Result, anyhow};
 use nix::NixPath;
 use num_enum::TryFromPrimitive;
@@ -2820,12 +2826,82 @@ fn execute_cfi_instruction<'elf>(
 
 /// Applies the unwind rules in `ctx` to `old_regs` and returns the register
 /// set for the caller's frame.
+///
+/// By the time this runs, `execute_cfi_instruction` has built one row of the
+/// unwind table in `ctx`: a rule for the CFA and a rule per register. This
+/// function turns that row into values.
+///
+/// It works in three steps:
+///
+/// 1. Compute the CFA. Read the register named by `ctx.cfa_rule`, add the
+///    offset, and record the result on `old_regs` with `set_cfa`. The CFA is
+///    also the caller's `rsp`, so write it there.
+/// 2. Walk `ctx.register_rules`. Each rule says how to recover one register
+///    in the caller:
+///    - `Undefined`: mark it undefined. The caller has no value for it.
+///    - `Same`: leave it alone. The caller's copy is unchanged.
+///    - `Register(src)`: copy the current value of register `src`.
+///    - `Offset(n)`: the value was saved in memory at `CFA + n`. Read 8
+///      bytes from the process.
+///    - `ValOffset(n)`: the value is `CFA + n` itself. Nothing is read.
+/// 3. Return the new register set.
+///
+/// All reads come from `old_regs` and all writes go to a copy, so the order
+/// of the rules does not change the result. The writes stay in that copy and
+/// are not committed to the inferior.
+///
+/// Returns an error if a DWARF register number has no matching register, if
+/// the CFA register is not 64 bits, or if a saved value cannot be read from
+/// memory.
 fn execute_unwind_rules(
     ctx: &UnwindContext<'_>,
     old_regs: &mut Registers,
     proc: &Process,
 ) -> Result<Registers> {
-    todo!()
+    let register_info = |dwarf_id: u32| {
+        get_register_info_by_dwarf_id(dwarf_id as i32)
+            .with_context(|| format!("No register with DWARF number {dwarf_id}"))
+    };
+    let mut unwound_regs = old_regs.clone();
+
+    let cfa_reg_info = register_info(ctx.cfa_rule.reg)?;
+    let RegisterValue::U64(cfa_reg_value) = old_regs.get_register_value(cfa_reg_info.id)? else {
+        return Err(anyhow!("CFA register {} is not 64 bits", cfa_reg_info.name));
+    };
+    let cfa = cfa_reg_value.wrapping_add_signed(ctx.cfa_rule.offset);
+    old_regs.set_cfa(VirtAddress::new(cfa as usize));
+
+    let rsp_info =
+        get_register_info(RegisterId::rsp).context("Failed to get register info for rsp")?;
+    unwound_regs.set_register_value(rsp_info, RegisterValue::U64(cfa))?;
+
+    for (&dwarf_id, &rule) in &ctx.register_rules {
+        let reg_info = register_info(dwarf_id)?;
+        match rule {
+            CallFrameInformationRule::Undefined => unwound_regs.undefine(reg_info.id),
+            CallFrameInformationRule::Same => {}
+            CallFrameInformationRule::Register(source) => {
+                let value = old_regs.get_register_value(register_info(source)?.id)?;
+                unwound_regs.set_register_value(reg_info, value)?;
+            }
+            CallFrameInformationRule::Offset(offset) => {
+                let address = VirtAddress::new(cfa.wrapping_add_signed(offset) as usize);
+                let bytes = proc.read_memory(address, 8)?;
+                let value = u64::from_le_bytes(
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .context("Short read of a saved register")?,
+                );
+                unwound_regs.set_register_value(reg_info, RegisterValue::U64(value))?;
+            }
+            CallFrameInformationRule::ValOffset(offset) => {
+                let value = cfa.wrapping_add_signed(offset);
+                unwound_regs.set_register_value(reg_info, RegisterValue::U64(value))?;
+            }
+        }
+    }
+    Ok(unwound_regs)
 }
 
 /// Entry points for the harnesses in `fuzz/`. They return only a count so

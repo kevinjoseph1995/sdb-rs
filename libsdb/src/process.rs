@@ -1441,10 +1441,28 @@ pub enum StopPointMode {
     Execute,
 }
 
+/// A snapshot of the inferior's registers, kept in the debugger.
+///
+/// `Process` owns one copy and keeps it in step with the inferior. Stack
+/// unwinding also builds a copy for each caller frame. Those copies are never
+/// written back to the inferior. They are a view of what the registers held
+/// when that frame was running.
 #[derive(Clone)]
 pub struct Registers {
+    /// The raw register state, in the layout `ptrace` uses. Each register is
+    /// found by its byte offset in this struct. See `RegisterInfo::offset`.
     data: user,
+    /// Registers that have no known value in this frame. The unwinder fills
+    /// this in when a CFI rule says `Undefined`, for example for the return
+    /// address in the outermost frame. Reading one of these fails.
+    ///
+    /// Each entry is a register's byte offset shifted right by one. The shift
+    /// makes a sub-register such as `al` share an entry with its parent `rax`,
+    /// so undefining one undefines the other.
     undefined: Vec<usize>,
+    /// The Canonical Frame Address of this frame: the value of the stack
+    /// pointer in the caller before the call instruction ran. It is `None`
+    /// until the unwinder computes it with `set_cfa`.
     cfa: Option<VirtAddress>,
 }
 
@@ -1476,7 +1494,7 @@ impl Registers {
             .is_some()
     }
 
-    fn undefine(&mut self, id: RegisterId) {
+    pub(crate) fn undefine(&mut self, id: RegisterId) {
         let info = register_info::get_register_info(id)
             .ok_or(anyhow!("Unexpected register id"))
             .unwrap();
@@ -1484,7 +1502,11 @@ impl Registers {
         self.undefined.push(canonical_offset);
     }
 
-    fn set_register_value(
+    pub(crate) fn set_cfa(&mut self, cfa: VirtAddress) {
+        self.cfa = Some(cfa);
+    }
+
+    pub(crate) fn set_register_value(
         &mut self,
         register_info: &'static RegisterInfo,
         value: RegisterValue,
