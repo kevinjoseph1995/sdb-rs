@@ -56,6 +56,19 @@ pub struct CompileUnit {
     data_range: std::ops::Range<usize>,
 }
 
+/// A lifetime-free handle to a DIE: which CU it is in and where it starts.
+///
+/// Unlike [`Die`], this holds no borrow of [`Dwarf`], so it can be stored in
+/// structures that live next to the `Dwarf` (such as the stack frames in
+/// `TargetState`). Turn it back into a [`Die`] with [`Dwarf::die_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DieRef {
+    /// Index into [`Dwarf::compile_units`] of the CU that owns the DIE.
+    cu_index: usize,
+    /// Offset of the DIE within that CU's `data`.
+    offset: usize,
+}
+
 struct IndexEntry {
     /// Index into [`Dwarf::compile_units`] of the owning CU.
     cu_index: usize,
@@ -295,7 +308,7 @@ struct EhHdr {
 /// `.eh_frame_hdr` is a sorted index from function start address to FDE
 /// offset. It lets us find the right FDE by binary search instead of
 /// scanning `.eh_frame`.
-struct CallFrameInformation {
+pub(crate) struct CallFrameInformation {
     eh_hdr: EhHdr,
     /// Parsed CIEs keyed by their offset within `.eh_frame`.
     cie_cache: RefCell<HashMap<usize, Rc<CommonInformationEntry>>>,
@@ -416,6 +429,10 @@ impl Dwarf {
         &self.elf
     }
 
+    pub(crate) fn cfi(&self) -> &CallFrameInformation {
+        &self.cfi
+    }
+
     pub fn compile_units(&self) -> &[CompileUnit] {
         &self.compile_units
     }
@@ -431,6 +448,25 @@ impl Dwarf {
     fn cu_data(&self, cu_index: usize) -> &[u8] {
         let range = self.compile_units[cu_index].data_range.clone();
         &self.debug_info()[range]
+    }
+
+    /// Parses the DIE that `die_ref` points at.
+    pub fn die_at(&self, die_ref: DieRef) -> Result<Die<'_>> {
+        let compile_unit = self
+            .compile_units
+            .get(die_ref.cu_index)
+            .ok_or_else(|| anyhow!("DieRef has invalid CU index {}", die_ref.cu_index))?;
+        let abbrev_table = self.get_abbrev_table(compile_unit.abbrev_offset)?;
+        let cu_data = self.cu_data(die_ref.cu_index);
+        if die_ref.offset >= cu_data.len() {
+            return Err(anyhow!(
+                "DieRef offset {:#x} is outside its compile unit",
+                die_ref.offset
+            ));
+        }
+        let mut cursor = Cursor::new(cu_data);
+        cursor.increment_cursor_by(die_ref.offset);
+        parse_die_raw(&mut cursor, self, die_ref.cu_index, abbrev_table)
     }
 
     /// Parses the FDE whose PC range contains `pc`. Returns `Ok(None)` when no
@@ -961,6 +997,38 @@ impl Dwarf {
         Ok(())
     }
 
+    /// The chain of function DIEs whose code covers `address`, outermost
+    /// first.
+    ///
+    /// Entry 0 is the `DW_TAG_subprogram` that owns the machine code at
+    /// `address`. Each entry after it is a `DW_TAG_inlined_subroutine` nested
+    /// in the entry before it, so the chain follows the source-level call
+    /// path the compiler flattened away. The last entry is the innermost: the
+    /// function a user would say the address is in.
+    ///
+    /// For example, if `baz` is inlined into `bar`, which is inlined into
+    /// `foo`, and `address` lands in the copy of `baz`, the result is
+    /// `[foo, bar, baz]`. A length of 1 means no inlining at that address.
+    ///
+    /// # The empty result
+    ///
+    /// Empty means no `DW_TAG_subprogram` covers `address`. The address has
+    /// no DWARF function: CRT startup code, a PLT stub, or a translation unit
+    /// built without `-g`. This is different from a function with no
+    /// inlining, which gives one entry, so callers can tell the two apart.
+    /// [`Stack::unwind`](crate::stack::Stack::unwind) uses it to end the walk,
+    /// because it has no way to name such a frame.
+    ///
+    /// # Details and limits
+    ///
+    /// - `address` is a file address, not a runtime one. Ranges are half-open:
+    ///   an entry covers `low <= address < high`.
+    /// - `address` has to come from the same ELF file as this `Dwarf`. One
+    ///   from another file matches nothing and gives an empty result.
+    /// - Only the direct children of each entry are searched. An inlined
+    ///   subroutine nested inside a `DW_TAG_lexical_block` is not found, and
+    ///   the chain stops one level short of it.
+    /// - A child DIE that fails to parse is skipped rather than reported.
     pub fn inline_stack_at_address(&self, address: FileAddress<'_>) -> Vec<DiePayload<'_>> {
         let func = match self.function_containing_address(address) {
             Some(Die::NonNull(die_payload)) => die_payload,
@@ -1080,6 +1148,15 @@ impl<'dw> Die<'dw> {
         match self {
             Die::Null(pos) => *pos,
             Die::NonNull(payload) => payload.position,
+        }
+    }
+
+    /// A lifetime-free handle to this DIE. `None` for a null DIE, which has no
+    /// owning CU recorded.
+    pub fn die_ref(&self) -> Option<DieRef> {
+        match self {
+            Die::Null(_) => None,
+            Die::NonNull(payload) => Some(payload.die_ref()),
         }
     }
 
@@ -1233,6 +1310,14 @@ impl<'dw> Die<'dw> {
 }
 
 impl<'dw> DiePayload<'dw> {
+    /// A lifetime-free handle to this DIE. See [`DieRef`].
+    pub fn die_ref(&self) -> DieRef {
+        DieRef {
+            cu_index: self.cu_index,
+            offset: self.position,
+        }
+    }
+
     pub fn children(&self) -> DieChildrenIter<'dw> {
         DieChildrenIter {
             cu_index: self.cu_index,
@@ -1923,6 +2008,14 @@ impl<'elf> LineTableEntry<'elf> {
     pub fn file_entry(&self) -> Option<usize> {
         self.file_entry
     }
+
+    /// The file and line of this row. `None` if the row names no valid file.
+    pub fn source_location(&self) -> Option<SourceLocation> {
+        Some(SourceLocation {
+            file_entry_index: self.file_entry?,
+            line: self.line,
+        })
+    }
 }
 
 impl LineTable {
@@ -2373,32 +2466,28 @@ impl CallFrameInformation {
     /// Unwinds one frame. `pc` is a file address so we know which ELF it
     /// belongs to (needed for shared libraries later). Fills in the CFA on
     /// `regs` and returns the register set for the caller's frame.
-    fn unwind<'elf>(
+    pub(crate) fn unwind<'elf>(
         &self,
         proc: &Process,
         pc: FileAddress<'elf>,
         regs: &mut Registers,
     ) -> Result<Registers> {
         let elf = pc.elf_handle;
-        let fde_start = self
+        let fde_offset = self
             .eh_hdr
-            .fde_offset_for_pc(pc.elf_handle, pc)?
-            .ok_or(anyhow!("Failed to get fde_start"))?;
-        let eh_frame_name_c_str = c".eh_frame";
-        let eh_frame_start = elf
-            .get_section_start_address(eh_frame_name_c_str)
-            .ok_or(anyhow!("Failed to get start of .eh_frame"))?
-            .address;
-        let eh_frame_bytes = elf
-            .get_section_content_by_name(eh_frame_name_c_str)
-            .ok_or(anyhow!("Failed to get the .eh_frame section"))?;
-        let mut cursor = Cursor::new(&eh_frame_bytes[(fde_start - eh_frame_start)..]);
+            .fde_offset_for_pc(elf, pc)?
+            .ok_or_else(|| anyhow!("No unwind information at PC"))?;
+        let eh_frame_bytes = eh_frame_section(elf)?;
+        // `parse_fde` needs a cursor over the whole section, because it
+        // follows the FDE's pointer back to its CIE.
+        let mut cursor = Cursor::new(eh_frame_bytes);
+        cursor.increment_cursor_by(fde_offset);
         let fde = parse_fde(self, elf, &mut cursor)?;
         if pc < fde.initial_location || pc >= (fde.initial_location + fde.address_range as usize) {
             return Err(anyhow!("No unwind information at PC"));
         }
         let mut context =
-            UnwindContext::new(elf, Cursor::new(fde.cie.instructions(&eh_frame_bytes)));
+            UnwindContext::new(elf, Cursor::new(fde.cie.instructions(eh_frame_bytes)));
         while !context.cursor.is_at_end() {
             execute_cfi_instruction(elf, &fde, &mut context, pc)?;
         }

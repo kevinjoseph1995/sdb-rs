@@ -1483,7 +1483,7 @@ impl Registers {
         }
     }
 
-    fn is_undefined(&self, id: RegisterId) -> bool {
+    pub(crate) fn is_undefined(&self, id: RegisterId) -> bool {
         let info = register_info::get_register_info(id)
             .ok_or(anyhow!("Unexpected register id"))
             .unwrap();

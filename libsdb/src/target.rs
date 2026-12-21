@@ -948,7 +948,7 @@ impl TargetState {
     }
 
     pub fn notify_stop(&self, process: &Process, _reason: &StopReason) -> Result<()> {
-        self.stack.reset_inline_height(self, process)
+        self.stack.unwind(self, process)
     }
 }
 

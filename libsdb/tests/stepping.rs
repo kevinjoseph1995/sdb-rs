@@ -267,6 +267,35 @@ fn step_in_through_an_inlined_function_reaches_its_callee() {
 }
 
 #[test]
+fn stopping_on_a_real_function_entry_hides_no_frame() {
+    // `inline_calls_leaf` is inlined into this scenario and its body calls the
+    // real `leaf`. Stop on `leaf`'s very first instruction, where the PC equals
+    // its `low_pc`. The inline stack there holds only `leaf` itself, which is a
+    // concrete function the program has already entered, so nothing is hidden.
+    let mut target = launch_at("inline_with_call_scenario");
+    let leaf = step_test_fixture_function_entry(&target, "leaf");
+    target
+        .set_address_breakpoint(leaf, false)
+        .expect("failed to set address breakpoint");
+    resume_to_breakpoint(&mut target);
+    assert_eq!(target.process.get_pc().unwrap(), leaf);
+    assert_eq!(inline_stack_len(&target), 1);
+
+    assert_eq!(
+        target.state.stack.get_inline_height(),
+        0,
+        "a concrete function's entry address must not be counted as a hidden inline frame"
+    );
+
+    // With a non-zero inline height, `step_in` would simulate an inlined step
+    // and leave the PC where it is instead of entering the body.
+    target.step_in().expect("step_in inside leaf failed");
+    assert_ne!(target.process.get_pc().unwrap(), leaf);
+    assert_eq!(function_name(&target), "leaf()");
+    assert_eq!(current_line(&target), line_of("leaf_body"));
+}
+
+#[test]
 fn step_over_a_loop_revisits_the_body_then_exits() {
     let mut target = launch_at("loop_scenario");
     let body = line_of("loop_body");
@@ -437,7 +466,6 @@ fn step_out_at_a_function_entry_returns_to_the_caller() {
 }
 
 #[test]
-#[ignore = "bug: notify_stop errors when a step lands outside the main executable (libc)"]
 fn stepping_off_the_end_of_main_leaves_the_program() {
     let mut target = launch_at("empty_scenario");
     step_over_until_line(&mut target, "empty_after", 3);
