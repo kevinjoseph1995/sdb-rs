@@ -1,4 +1,4 @@
-use crate::dwarf_constants::{DwAt, DwEhPe, DwForm, DwLne, DwLns, DwTag};
+use crate::dwarf_constants::{DwAt, DwCfa, DwEhPe, DwForm, DwLne, DwLns, DwTag};
 use crate::elf::Elf;
 use crate::language::SourceLanguage;
 use crate::process::{Process, Registers};
@@ -332,6 +332,7 @@ enum CallFrameInformationRule {
 /// a call, or `rbp + 16` once the frame pointer is set up. The CFA is the
 /// stack pointer value in the caller before the call instruction ran.
 /// `Offset` and `ValOffset` register rules are relative to it.
+#[derive(Clone, Copy)]
 struct CfaRegisterRule {
     /// DWARF register number, not the x86-64 hardware register number.
     reg: u32,
@@ -2292,6 +2293,13 @@ fn text_section_start(elf: &Elf) -> Result<u64> {
         .unwrap_or(0))
 }
 
+fn got_plt_section_start(elf: &Elf) -> Result<u64> {
+    Ok(elf
+        .get_section_start_address(c".got.plt")
+        .map(|a| a.address as u64)
+        .unwrap_or(0))
+}
+
 fn parse_eh_frame_pointer_with_base(
     cursor: &mut Cursor<'_>,
     encoding: u8,
@@ -2588,17 +2596,226 @@ impl<'elf> UnwindContext<'elf> {
             register_rule_stack: Vec::new(),
         }
     }
+
+    fn advance_location(&mut self, delta: u64, code_alignment_factor: u64) {
+        let offset = delta.wrapping_mul(code_alignment_factor);
+        self.location = self.location + offset as usize;
+    }
+
+    /// Resets the rule for `register` to the one the CIE gave it.
+    fn restore_register(&mut self, register: u32) {
+        match self.cie_register_rules.get(&register) {
+            Some(rule) => self.register_rules.insert(register, *rule),
+            None => self.register_rules.remove(&register),
+        };
+    }
 }
 
 /// Executes the single CFI instruction at the context's cursor and updates
 /// the unwind context.
+///
+/// Call frame information describes, for each instruction address in a
+/// function, how to recover the caller's registers. It is stored as a small
+/// bytecode program instead of a full table. Running that program up to a
+/// given address produces the table row for that address.
+///
+/// Each call decodes one opcode and its operands, leaves the cursor at the
+/// next instruction, and does one of the following:
+///
+/// - moves `ctx.location` forward (`advance_loc*`, `set_loc`)
+/// - changes the rule for computing the CFA (`def_cfa*`)
+/// - changes the rule for recovering one register (`offset*`, `val_offset*`,
+///   `register`, `undefined`, `same_value`, `restore*`)
+/// - saves or restores the current rules (`remember_state`, `restore_state`)
+/// - does nothing (`nop`)
+///
+/// This only builds rules. It does not read the process's registers or memory.
+///
+/// The caller drives the loop. It first runs the CIE's initial instructions,
+/// copies the result into `ctx.cie_register_rules` for `restore*` to use, and
+/// then runs the FDE's instructions until `ctx.location` passes the target PC.
+///
+/// Returns an error for unknown or vendor-specific opcodes, for DWARF
+/// expression opcodes (not yet implemented), and for `restore_state` with no
+/// saved state.
 fn execute_cfi_instruction<'elf>(
     elf: &'elf Elf,
     fde: &FrameDescriptionEntry<'elf>,
     ctx: &mut UnwindContext<'elf>,
     pc: FileAddress<'elf>,
 ) -> Result<()> {
-    todo!()
+    let cie = &*(fde.cie);
+    let current = &mut ctx.cursor;
+    let text_section_start = text_section_start(elf)?;
+    let plt_start = got_plt_section_start(elf)?;
+
+    // The top two bits select a primary opcode, which carries its operand in
+    // the low six bits.
+    let opcode = current.read_u8()?;
+    let primary_opcode = opcode & 0b1100_0000;
+    let extended_opcode = opcode & 0b0011_1111;
+    // A zero primary opcode means the low six bits are the opcode itself.
+    let operation = if primary_opcode != 0 {
+        primary_opcode
+    } else {
+        extended_opcode
+    };
+    let data_alignment_factor = cie.data_alignment_factor as i64;
+
+    match DwCfa::try_from(operation)? {
+        DwCfa::AdvanceLoc => {
+            // The DW_CFA_advance_loc instruction advances the current location by the
+            // value encoded in the least significant 6 bits of the opcode, multiplied by the
+            // code_alignment_factor.
+            ctx.advance_location(u64::from(extended_opcode), cie.code_alignment_factor);
+        }
+        DwCfa::Offset => {
+            // The DW_CFA_offset instruction takes two operands: a
+            // DWARF register number encoded in the least significant 6 bits of the opcode
+            // and an additional ULEB128 offset. Then, it sets the rule for the given register
+            // to offset(N), where N is the given offset multiplied by data_alignment_factor.
+            let offset = (current.uleb128()? as i64).wrapping_mul(data_alignment_factor);
+            ctx.register_rules.insert(
+                u32::from(extended_opcode),
+                CallFrameInformationRule::Offset(offset),
+            );
+        }
+        DwCfa::Restore => {
+            // The DW_CFA_restore instruction takes one operand, a DWARF register number
+            // encoded in the least significant 6 bits of the opcode, and then resets the rule
+            // for the given register to its original value in the CIE’s register rules.
+            ctx.restore_register(u32::from(extended_opcode));
+        }
+        DwCfa::Nop => {}
+        DwCfa::SetLoc => {
+            // A PC-relative pointer is relative to the address of the field
+            // itself. The cursor spans a sub-slice of .eh_frame, so first find
+            // where that slice sits within the section.
+            let eh_frame = eh_frame_section(elf)?;
+            let section_address = elf
+                .get_section_header_by_name(c".eh_frame")
+                .context(".eh_frame section missing")?
+                .sh_addr;
+            let section_offset =
+                current.bytes.as_ptr().addr() - eh_frame.as_ptr().addr() + current.position();
+            let location = parse_eh_frame_pointer(
+                elf,
+                current,
+                cie.fde_pointer_encoding,
+                section_address + section_offset as u64,
+                text_section_start,
+                plt_start,
+                fde.initial_location.address as u64,
+            )?;
+            ctx.location = FileAddress::new(elf, location as usize);
+        }
+        DwCfa::AdvanceLoc1 => {
+            let delta = u64::from(current.read_u8()?);
+            ctx.advance_location(delta, cie.code_alignment_factor);
+        }
+        DwCfa::AdvanceLoc2 => {
+            let delta = u64::from(current.read_u16()?);
+            ctx.advance_location(delta, cie.code_alignment_factor);
+        }
+        DwCfa::AdvanceLoc4 => {
+            let delta = u64::from(current.read_u32()?);
+            ctx.advance_location(delta, cie.code_alignment_factor);
+        }
+        // The DW_CFA_def_cfa* instructions set the rule for computing the CFA,
+        // which is the value of a register plus an offset.
+        DwCfa::DefCfa => {
+            // Sets both the register and the offset. Both operands are ULEB128.
+            // The offset is in bytes; data_alignment_factor does not apply.
+            ctx.cfa_rule.reg = current.uleb128()? as u32;
+            ctx.cfa_rule.offset = current.uleb128()? as i64;
+        }
+        DwCfa::DefCfaSf => {
+            // Like DW_CFA_def_cfa, but the offset is a SLEB128, so it can be
+            // negative. It is also factored: multiply it by
+            // data_alignment_factor to get bytes.
+            ctx.cfa_rule.reg = current.uleb128()? as u32;
+            ctx.cfa_rule.offset = current.sleb128()?.wrapping_mul(data_alignment_factor);
+        }
+        DwCfa::DefCfaRegister => {
+            // Changes only the register and keeps the current offset. A typical
+            // use is in a prologue, after `mov rbp, rsp`, to switch from rsp to
+            // rbp.
+            ctx.cfa_rule.reg = current.uleb128()? as u32;
+        }
+        DwCfa::DefCfaOffset => {
+            // Changes only the offset and keeps the current register. A typical
+            // use is after a `push` or `sub rsp, N` moves the stack pointer.
+            // The ULEB128 offset is in bytes (not factored).
+            ctx.cfa_rule.offset = current.uleb128()? as i64;
+        }
+        DwCfa::DefCfaOffsetSf => {
+            // Like DW_CFA_def_cfa_offset, but the offset is a factored SLEB128.
+            ctx.cfa_rule.offset = current.sleb128()?.wrapping_mul(data_alignment_factor);
+        }
+        DwCfa::Undefined => {
+            let register = current.uleb128()? as u32;
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::Undefined);
+        }
+        DwCfa::SameValue => {
+            let register = current.uleb128()? as u32;
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::Same);
+        }
+        DwCfa::OffsetExtended => {
+            let register = current.uleb128()? as u32;
+            let offset = (current.uleb128()? as i64).wrapping_mul(data_alignment_factor);
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::Offset(offset));
+        }
+        DwCfa::OffsetExtendedSf => {
+            let register = current.uleb128()? as u32;
+            let offset = current.sleb128()?.wrapping_mul(data_alignment_factor);
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::Offset(offset));
+        }
+        DwCfa::ValOffset => {
+            let register = current.uleb128()? as u32;
+            let offset = (current.uleb128()? as i64).wrapping_mul(data_alignment_factor);
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::ValOffset(offset));
+        }
+        DwCfa::ValOffsetSf => {
+            let register = current.uleb128()? as u32;
+            let offset = current.sleb128()?.wrapping_mul(data_alignment_factor);
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::ValOffset(offset));
+        }
+        DwCfa::Register => {
+            let register = current.uleb128()? as u32;
+            let source = current.uleb128()? as u32;
+            ctx.register_rules
+                .insert(register, CallFrameInformationRule::Register(source));
+        }
+        DwCfa::RestoreExtended => {
+            let register = current.uleb128()? as u32;
+            ctx.restore_register(register);
+        }
+        DwCfa::RememberState => {
+            ctx.register_rule_stack
+                .push((ctx.register_rules.clone(), ctx.cfa_rule));
+        }
+        DwCfa::RestoreState => {
+            let (register_rules, cfa_rule) = ctx
+                .register_rule_stack
+                .pop()
+                .context("DW_CFA_restore_state without a remembered state")?;
+            ctx.register_rules = register_rules;
+            ctx.cfa_rule = cfa_rule;
+        }
+        DwCfa::DefCfaExpression | DwCfa::Expression | DwCfa::ValExpression => {
+            return Err(anyhow!("DWARF expressions are not yet implemented"));
+        }
+        DwCfa::LoUser | DwCfa::HiUser => {
+            return Err(anyhow!("Unsupported CFI opcode: {operation:#x}"));
+        }
+    }
+    Ok(())
 }
 
 /// Applies the unwind rules in `ctx` to `old_regs` and returns the register
