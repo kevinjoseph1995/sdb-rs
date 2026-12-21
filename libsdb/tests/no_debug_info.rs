@@ -31,13 +31,11 @@ fn elf_parses_stripped_binary_with_empty_symbol_table() {
     let elf = Elf::new(&path).expect("Elf::new should not fail on a fully stripped binary");
 
     assert!(
-        elf.get_section_header_by_name(CStr::from_bytes_with_nul(b".debug_info\0").unwrap())
-            .is_none(),
+        elf.get_section_header_by_name(c".debug_info").is_none(),
         "stripped fixture should not carry `.debug_info`"
     );
     assert!(
-        elf.get_section_header_by_name(CStr::from_bytes_with_nul(b".symtab\0").unwrap())
-            .is_none(),
+        elf.get_section_header_by_name(c".symtab").is_none(),
         "stripped fixture should not carry `.symtab`"
     );
 

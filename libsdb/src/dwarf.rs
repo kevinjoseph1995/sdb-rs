@@ -416,9 +416,7 @@ impl Dwarf {
     /// The whole `.debug_info` section, resolved from the ELF on demand.
     fn debug_info(&self) -> &[u8] {
         self.elf
-            .get_section_content_by_name(
-                CStr::from_bytes_with_nul(b".debug_info\0").expect("nul-terminated"),
-            )
+            .get_section_content_by_name(c".debug_info")
             .expect("`.debug_info` was present at construction")
     }
 
@@ -644,19 +642,15 @@ impl Dwarf {
     ///
     /// Returns `Ok(None)` when the ELF has no `.debug_info` section.
     fn build_compile_units(elf: &Elf) -> Result<Option<Vec<CompileUnit>>> {
-        let debug_info_bytes =
-            match elf.get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_info\0")?) {
-                Some(debug_info_bytes) => debug_info_bytes,
-                None => return Ok(None),
-            };
+        let debug_info_bytes = match elf.get_section_content_by_name(c".debug_info") {
+            Some(debug_info_bytes) => debug_info_bytes,
+            None => return Ok(None),
+        };
         Ok(Some(parse_compile_units(debug_info_bytes)?))
     }
 
     fn build_line_tables(&self) -> Result<Vec<Option<LineTable>>> {
-        let debug_line_bytes = match self
-            .elf
-            .get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_line\0")?)
-        {
+        let debug_line_bytes = match self.elf.get_section_content_by_name(c".debug_line") {
             Some(debug_line_bytes) => debug_line_bytes,
             // No `.debug_line` section: keep the parallel-vector invariant by
             // giving every compile unit a `None` line table rather than
@@ -1631,7 +1625,7 @@ impl<'dw> Attr<'dw> {
                 let string_table = self
                     .dwarf
                     .elf
-                    .get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_str\0")?)
+                    .get_section_content_by_name(c".debug_str")
                     .ok_or(anyhow!("Failed to find .debug_str section"))?;
                 let mut cursor = Cursor::new(
                     string_table
@@ -1688,12 +1682,12 @@ impl AttrSpec {
 // --- Abbreviations ---
 
 fn parse_abbrev_table(elf: &Elf, offset: usize) -> Result<AbbrevTable> {
-    let section_buffer: &[u8] = elf
-        .get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_abbrev\0").unwrap())
-        .context(format!(
-            "Failed to find the .debug_abbrev section in {:?}",
-            &elf.path
-        ))?;
+    let section_buffer: &[u8] =
+        elf.get_section_content_by_name(c".debug_abbrev")
+            .context(format!(
+                "Failed to find the .debug_abbrev section in {:?}",
+                &elf.path
+            ))?;
     parse_abbrev_table_from_section(section_buffer, offset)
 }
 
@@ -1744,7 +1738,7 @@ fn parse_abbrev_table_from_section(section_buffer: &[u8], offset: usize) -> Resu
 
 /// Resolves the `.debug_ranges` section bytes.
 fn debug_ranges_section(elf: &Elf) -> Result<&[u8]> {
-    elf.get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_ranges\0")?)
+    elf.get_section_content_by_name(c".debug_ranges")
         .ok_or_else(|| anyhow!("Failed to find .debug_ranges"))
 }
 
@@ -2037,7 +2031,7 @@ fn path_ends_in(lhs: &Path, rhs: &Path) -> bool {
 
 /// Resolves the `.debug_line` section bytes.
 fn debug_line_section(elf: &Elf) -> Result<&[u8]> {
-    elf.get_section_content_by_name(CStr::from_bytes_with_nul(b".debug_line\0")?)
+    elf.get_section_content_by_name(c".debug_line")
         .ok_or_else(|| anyhow!("Failed to find .debug_line"))
 }
 
@@ -2287,13 +2281,13 @@ impl CommonInformationEntry {
 }
 
 fn eh_frame_section(elf: &Elf) -> Result<&[u8]> {
-    elf.get_section_content_by_name(CStr::from_bytes_with_nul(b".eh_frame\0")?)
+    elf.get_section_content_by_name(c".eh_frame")
         .context(".eh_frame section missing")
 }
 
 fn text_section_start(elf: &Elf) -> Result<u64> {
     Ok(elf
-        .get_section_start_address(CStr::from_bytes_with_nul(b".text\0")?)
+        .get_section_start_address(c".text")
         .map(|a| a.address as u64)
         .unwrap_or(0))
 }
@@ -2376,8 +2370,7 @@ impl CallFrameInformation {
             .eh_hdr
             .fde_offset_for_pc(pc.elf_handle, pc)?
             .ok_or(anyhow!("Failed to get fde_start"))?;
-        let eh_frame_name_c_str =
-            CStr::from_bytes_with_nul(b".eh_frame\0").expect("Null string not found");
+        let eh_frame_name_c_str = c".eh_frame";
         let eh_frame_start = elf
             .get_section_start_address(eh_frame_name_c_str)
             .ok_or(anyhow!("Failed to get start of .eh_frame"))?
@@ -2418,7 +2411,7 @@ fn parse_fde<'e>(
     cursor: &mut Cursor<'e>,
 ) -> Result<FrameDescriptionEntry<'e>> {
     let eh_frame_sh_offset = elf
-        .get_section_header_by_name(CStr::from_bytes_with_nul(b".eh_frame\0")?)
+        .get_section_header_by_name(c".eh_frame")
         .ok_or_else(|| anyhow!("Failed to find .eh_frame section header"))?
         .sh_addr as usize;
 
@@ -2475,7 +2468,7 @@ fn parse_fde<'e>(
 }
 
 fn eh_frame_hdr_section(elf: &Elf) -> Result<&[u8]> {
-    elf.get_section_content_by_name(CStr::from_bytes_with_nul(b".eh_frame_hdr\0")?)
+    elf.get_section_content_by_name(c".eh_frame_hdr")
         .context(".eh_frame_hdr section missing")
 }
 
@@ -2504,7 +2497,7 @@ impl EhHdr {
         let section_data = eh_frame_hdr_section(elf)?;
         let text_section_start = text_section_start(elf)?;
         let eh_hdr_sh_offset = elf
-            .get_section_header_by_name(CStr::from_bytes_with_nul(b".eh_frame_hdr\0")?)
+            .get_section_header_by_name(c".eh_frame_hdr")
             .context(".eh_frame_hdr section missing")?
             .sh_addr as usize;
         let encoding_size = eh_frame_pointer_encoding_size(self.encoding)?;
@@ -2559,7 +2552,7 @@ impl EhHdr {
             0,
         )?;
         let eh_frame_sh_offset = elf
-            .get_section_header_by_name(CStr::from_bytes_with_nul(b".eh_frame\0")?)
+            .get_section_header_by_name(c".eh_frame")
             .context(".eh_frame section missing")?
             .sh_addr;
         let fde_section_offset = fde_file_offset
@@ -3154,7 +3147,7 @@ mod tests {
     }
 
     fn main_address(elf: &Elf) -> usize {
-        let main_syms = elf.get_symbols_with_name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+        let main_syms = elf.get_symbols_with_name(c"main");
         main_syms
             .first()
             .expect("fixture should have a 'main' symbol")

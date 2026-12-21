@@ -402,12 +402,12 @@ impl Elf {
         let symbol_table_section_header = match Self::get_section_header_by_name_internal(
             section_map,
             section_headers,
-            CStr::from_bytes_with_nul(b".symtab\0").unwrap(),
+            c".symtab",
         )
         .or(Self::get_section_header_by_name_internal(
             section_map,
             section_headers,
-            CStr::from_bytes_with_nul(b".dynsym\0").unwrap(),
+            c".dynsym",
         )) {
             Some(header) => header,
             None => return Ok(Vec::new()), // No symbol table found, so we return an empty vector.
@@ -576,8 +576,8 @@ impl Elf {
 
     pub fn get_string(&self, string_offset: usize) -> Option<&CStr> {
         if let Some(section_header) = self
-            .get_section_header_by_name(CStr::from_bytes_with_nul(b".strtab\0").unwrap())
-            .or(self.get_section_header_by_name(CStr::from_bytes_with_nul(b".dynstr\0").unwrap()))
+            .get_section_header_by_name(c".strtab")
+            .or(self.get_section_header_by_name(c".dynstr"))
         {
             let string_table_offset = section_header.sh_offset as usize;
             let string_table_size = section_header.sh_size as usize;

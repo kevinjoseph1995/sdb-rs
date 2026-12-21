@@ -234,7 +234,7 @@ fn test_dwarf_find_main() {
                                 let name = name_attr
                                     .as_string()
                                     .expect("Failed to interpret attr as string");
-                                return name == CStr::from_bytes_with_nul(b"main\0").unwrap();
+                                return name == c"main";
                             }
                         }
                         return false;

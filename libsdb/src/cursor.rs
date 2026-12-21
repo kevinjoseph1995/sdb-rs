@@ -187,8 +187,6 @@ impl_read_int! {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-
     use super::*;
 
     // uleb128 tests
@@ -364,15 +362,15 @@ mod tests {
         let mut cursor = Cursor::new(&input_bytes);
         assert_eq!(
             cursor.read_string().expect("Failed to extract \"Hello\""),
-            &CString::from_vec_with_nul(b"Hello\0".to_vec()).unwrap()
+            c"Hello"
         );
         assert_eq!(
             cursor.read_string().expect("Failed to extract \"World\""),
-            &CString::from_vec_with_nul(b"World\0".to_vec()).unwrap()
+            c"World"
         );
         assert_eq!(
             cursor.read_string().expect("Failed to extract \"Hello\""),
-            &CString::from_vec_with_nul(b"QWERTY\0".to_vec()).unwrap()
+            c"QWERTY"
         );
         assert!(cursor.is_at_end());
     }
@@ -391,7 +389,7 @@ mod tests {
             cursor
                 .read_string()
                 .expect("Failed to extract empty string"),
-            &CString::from_vec_with_nul(b"\0".to_vec()).unwrap()
+            c""
         );
         assert!(cursor.is_at_end());
     }
@@ -404,7 +402,7 @@ mod tests {
         let mut cursor = Cursor::new(b"ABC\0");
         assert_eq!(
             cursor.read_string().expect("Failed to extract \"ABC\""),
-            &CString::from_vec_with_nul(b"ABC\0".to_vec()).unwrap()
+            c"ABC"
         );
         assert!(cursor.is_at_end());
     }
@@ -417,7 +415,7 @@ mod tests {
         let mut cursor = Cursor::new(b"hi\0\x2a");
         assert_eq!(
             cursor.read_string().expect("Failed to extract \"hi\""),
-            &CString::from_vec_with_nul(b"hi\0".to_vec()).unwrap()
+            c"hi"
         );
         assert!(!cursor.is_at_end());
         assert_eq!(cursor.read_u8().unwrap(), 0x2a);
