@@ -163,12 +163,24 @@ pub struct RangeListIterator<'elf> {
     base_address: FileAddress<'elf>,
 }
 
+/// A place in the source: which file, and which line of it.
+///
+/// The file is an index into the `file_entries` of one compile unit's line
+/// table, so turning it into a path needs that unit.
+/// [`Dwarf::source_location_file`] does so, taking the unit from a [`DieRef`].
+#[derive(Clone, Copy)]
 pub struct SourceLocation {
     /// Index into LineTable::file_entries
-    #[allow(dead_code)]
     file_entry_index: usize,
-    #[allow(dead_code)]
     line: u64,
+}
+
+impl SourceLocation {
+    /// The source line. Line 0 is DWARF's marker for generated code that
+    /// belongs to no line of source.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
 }
 
 pub struct FileEntry {
@@ -670,6 +682,26 @@ impl Dwarf {
     pub fn line_entry_file(&self, entry: &LineTableEntry<'_>) -> Option<&FileEntry> {
         let cu_index = self.compile_unit_containing_address(entry.address())?;
         self.line_table_file(cu_index, entry.file_entry()?)
+    }
+
+    /// Resolves a [`SourceLocation`] to the file it names.
+    ///
+    /// A location's file index is relative to one compile unit's line table,
+    /// and `die` supplies that unit: pass a DIE from the CU the location came
+    /// from. For a stack frame that is the frame's own function, whichever way
+    /// the location was built. The line table consulted for a frame's PC is
+    /// that of the CU containing the PC, and an inlined subroutine, whose
+    /// `DW_AT_call_file` gives the location of an inlined frame, lives in the
+    /// CU of the function it is inlined into.
+    ///
+    /// Returns `None` if that CU has no line program, or if the index is out
+    /// of its range.
+    pub fn source_location_file(
+        &self,
+        die: DieRef,
+        location: &SourceLocation,
+    ) -> Option<&FileEntry> {
+        self.line_table_file(die.cu_index, location.file_entry_index)
     }
 
     fn build_function_index(&self) -> Result<HashMap<String, Vec<IndexEntry>>> {

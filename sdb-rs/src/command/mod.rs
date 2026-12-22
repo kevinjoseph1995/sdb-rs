@@ -76,6 +76,8 @@ pub enum CommandCategory {
     Disassemble,
     Watchpoint(WatchpointCommandCategory),
     Catchpoint(CatchpointCategory),
+    Up,
+    Down,
 }
 
 use BreakpointCommandCategory::*;
@@ -133,6 +135,22 @@ const COMMAND_METADATA_LIST: &[CommandMetadata] = &[
         "Dump child process output",
         [],
         Some(DumpChildOutput),
+        None,
+        []
+    ),
+    cmd!(
+        ["up"],
+        "Select the stack frame above the current one",
+        [],
+        Some(Up),
+        None,
+        []
+    ),
+    cmd!(
+        ["down"],
+        "Select the stack frame below the current one",
+        [],
+        Some(Down),
         None,
         []
     ),

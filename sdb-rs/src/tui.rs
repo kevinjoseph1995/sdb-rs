@@ -19,8 +19,6 @@ use crate::command::{
 };
 use libsdb::{
     Sysno,
-    dwarf::Die,
-    dwarf_constants::DwTag,
     process::{HardwareStopPointId, StopReason},
     target::Target,
 };
@@ -272,57 +270,66 @@ impl Application {
             }
         }
         if self.target.process.get_state() == libsdb::process::ProcessHandleState::Stopped {
-            // Any failure to find the source falls back to disassembly, so the
-            // stop report itself never fails.
-            let location = match self.source_location_at_pc() {
-                Ok(location) => location,
-                Err(error) => {
-                    println!("Could not resolve source location: {error:#}");
-                    None
-                }
-            };
-            match location {
-                Some((path, line)) => print_source(path, line, 3)?,
-                None => command::disassemble_command::print_disassembly(
-                    &self.target.process,
-                    1,
-                    self.target.process.get_pc().ok(),
-                )?,
-            }
+            self.print_code_location()?;
         }
         Ok(())
     }
 
-    /// The source file and line to show for the current stop, or `None` when
-    /// the PC has no source line.
-    fn source_location_at_pc(&self) -> Result<Option<(&Path, usize)>> {
-        let state = &self.target.state;
-        let inline_height = state.stack.get_inline_height() as usize;
-        if inline_height > 0 {
-            let mut inline_stack = state
-                .stack
-                .inline_stack_at_pc(state, &self.target.process)?;
-            let frame = Die::NonNull(inline_stack.swap_remove(inline_stack.len() - inline_height));
-            // The inline height also counts the enclosing function when the PC
-            // is at its first instruction. Only an inlined frame has a call
-            // site to show; for the function itself the line table is right.
-            if frame.tag() == Some(DwTag::InlinedSubroutine) {
-                return Ok(Some((frame.file_entry()?.path(), frame.line()? as usize)));
+    /// Shows where the selected frame is: the source around its line, or a
+    /// disassembly of the current instruction when there is no source for it.
+    ///
+    /// A failure to resolve the source is reported and then treated as "no
+    /// source", so this falls back to disassembly rather than failing. That
+    /// keeps a stop report from failing just because the debug info is thin.
+    /// An error here means the fallback itself could not be printed.
+    fn print_code_location(&self) -> Result<()> {
+        let location = match self.selected_frame_source() {
+            Ok(location) => location,
+            Err(error) => {
+                println!("Could not resolve source location: {error:#}");
+                None
             }
+        };
+        match location {
+            Some((path, line)) => print_source(path, line, 3),
+            None => command::disassemble_command::print_disassembly(
+                &self.target.process,
+                1,
+                self.target.process.get_pc().ok(),
+            ),
         }
-        let Some(entry) = self.target.line_entry_at_pc()? else {
+    }
+
+    /// The source file and line to show for the selected frame, or `None` when
+    /// it has no source line.
+    ///
+    /// This reads the frame rather than the PC, so `up` and `down` move the
+    /// display: only frame 0 sits at the PC, and every other frame sits at the
+    /// call it is waiting on. The frame list also already accounts for
+    /// inlining. Its hidden inline frames are the calls the PC has reached by
+    /// address but not by source, and the innermost visible frame is stopped
+    /// at the first of those calls, so its location is the call site rather
+    /// than the line table's row for the PC.
+    fn selected_frame_source(&self) -> Result<Option<(&Path, usize)>> {
+        let state = &self.target.state;
+        // Copy what is needed out of the frame, so the borrow of the frame
+        // list ends here rather than being held across the lookup below.
+        let Some((function, location)) = state.stack.current_frame().and_then(|frame| {
+            let location = *frame.location()?;
+            Some((frame.function(), location))
+        }) else {
             return Ok(None);
         };
         // Line 0 marks compiler-generated code with no source line.
-        if entry.line() == 0 {
+        if location.line() == 0 {
             return Ok(None);
         }
         let file = state
             .dwarf
             .as_ref()
-            .and_then(|dwarf| dwarf.line_entry_file(&entry))
-            .context("Failed to resolve source file for line entry at PC")?;
-        Ok(Some((file.path(), entry.line() as usize)))
+            .and_then(|dwarf| dwarf.source_location_file(function, &location))
+            .context("Failed to resolve source file for the selected frame")?;
+        Ok(Some((file.path(), location.line() as usize)))
     }
 
     fn handle_command(&mut self, command: Command) -> Result<()> {
@@ -405,6 +412,16 @@ impl Application {
             CommandCategory::StepOut => {
                 let stop_reason = self.target.step_out()?;
                 self.handle_stop_reason(stop_reason)?;
+                Ok(())
+            }
+            CommandCategory::Up => {
+                self.target.state.stack.up()?;
+                self.print_code_location()?;
+                Ok(())
+            }
+            CommandCategory::Down => {
+                self.target.state.stack.down()?;
+                self.print_code_location()?;
                 Ok(())
             }
         }

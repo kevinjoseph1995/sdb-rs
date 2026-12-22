@@ -100,6 +100,24 @@ pub struct StackFrame {
     location: Option<SourceLocation>,
 }
 
+impl StackFrame {
+    /// The `DW_TAG_subprogram` or `DW_TAG_inlined_subroutine` DIE of this
+    /// frame's function. Resolve it with `Dwarf::die_at`.
+    pub fn function(&self) -> DieRef {
+        self.function
+    }
+
+    /// Where this frame is stopped in the source: the line the PC is on for
+    /// frame 0, and the line of the call it is waiting on for every other
+    /// frame. `None` when the debug info gives no line.
+    ///
+    /// The file is relative to a compile unit's line table; pass this and
+    /// [`StackFrame::function`] to `Dwarf::source_location_file` for a path.
+    pub fn location(&self) -> Option<&SourceLocation> {
+        self.location.as_ref()
+    }
+}
+
 impl Stack {
     /// Creates an empty stack: no frames loaded and an inline height of 0.
     pub fn new() -> Self {
@@ -369,6 +387,18 @@ impl Stack {
         })
     }
 
+    /// The frame the user has selected, or `None` when no frames are loaded.
+    /// This is the frame every command reports on, so it is what the stop
+    /// report and `up`/`down` show.
+    ///
+    /// The result borrows the frame list. Drop it before the next stop.
+    pub fn current_frame(&self) -> Option<Ref<'_, StackFrame>> {
+        Ref::filter_map(self.frames.borrow(), |frames| {
+            frames.as_deref()?.get(self.current_frame.get())
+        })
+        .ok()
+    }
+
     /// Registers of the selected frame.
     ///
     /// Panics if no frames are loaded.
@@ -486,6 +516,51 @@ mod tests {
 
     fn expected(frames: &[(&str, bool)]) -> Vec<(String, bool)> {
         frames.iter().map(|&(n, i)| (n.to_string(), i)).collect()
+    }
+
+    /// The text of the source line the selected frame reports, trimmed. This
+    /// is the line a caller such as the TUI shows for that frame, resolved the
+    /// same way: file from the frame's compile unit, line from its location.
+    ///
+    /// Comparing the text rather than the number keeps the test readable and
+    /// survives edits to the fixture above the lines it checks.
+    fn selected_frame_line(target: &Target) -> String {
+        let dwarf = target.state.dwarf.as_ref().expect("fixture has no DWARF");
+        let frame = target
+            .state
+            .stack
+            .current_frame()
+            .expect("no frame is selected");
+        let location = frame.location().expect("selected frame has no location");
+        let file = dwarf
+            .source_location_file(frame.function(), location)
+            .expect("failed to resolve the frame's source file");
+        let source = std::fs::read_to_string(file.path()).expect("failed to read fixture source");
+        source
+            .lines()
+            .nth(location.line() as usize - 1)
+            .expect("reported line is past the end of the file")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn the_selected_frame_reports_the_line_it_is_stopped_at() {
+        let target = launch_at("pet_cat");
+        let stack = &target.state.stack;
+        // `scratch_ears` is inlined into `pet_cat` and begins at the PC, so it
+        // is hidden and `pet_cat` is the innermost visible frame, stopped at
+        // the call the PC has reached by address but not by source.
+        assert_eq!(selected_frame_line(&target), "scratch_ears();");
+        // Each caller is stopped at its call, not at the PC.
+        stack.up().unwrap();
+        assert_eq!(selected_frame_line(&target), "pet_cat();");
+        stack.up().unwrap();
+        assert_eq!(selected_frame_line(&target), "find_happiness();");
+        // `main`'s caller is in libc, where the walk stops.
+        assert!(stack.up().is_err());
+        stack.down().unwrap();
+        assert_eq!(selected_frame_line(&target), "pet_cat();");
     }
 
     #[test]
