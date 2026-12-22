@@ -16,9 +16,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v5
+    - name: Install nextest
+      uses: taiki-e/install-action@nextest
     - name: Build
-      run: cargo build --verbose
-    - name: Run application tests
-      run: cargo test --verbose
-    - name: Run library tests
-      run: cargo test --verbose --package libsdb
+      run: cargo build --workspace --all-targets --verbose
+    - name: Run tests
+      run: cargo nextest run --workspace
