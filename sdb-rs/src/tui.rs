@@ -371,11 +371,9 @@ impl Application {
                 Ok(())
             }
             CommandCategory::Help => self.handle_help_command(command),
-            CommandCategory::Register(cmd) => cmd.handle_command(
-                last_in_chain.metadata,
-                command.args,
-                &mut self.target.process,
-            ),
+            CommandCategory::Register(cmd) => {
+                cmd.handle_command(last_in_chain.metadata, command.args, &mut self.target)
+            }
             CommandCategory::Breakpoint(cmd) => {
                 cmd.handle_command(last_in_chain.metadata, command.args, &mut self.target)
             }

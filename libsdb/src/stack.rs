@@ -399,6 +399,23 @@ impl Stack {
         .ok()
     }
 
+    /// Registers of the selected frame, or `None` when no frames are loaded.
+    ///
+    /// Use this rather than [`Stack::regs`] wherever the stack may be empty,
+    /// which it is whenever the PC is outside the main executable or the
+    /// target has no DWARF.
+    ///
+    /// The result borrows the frame list. Drop it before the next stop.
+    pub fn current_registers(&self) -> Option<Ref<'_, Registers>> {
+        Ref::filter_map(self.frames.borrow(), |frames| {
+            frames
+                .as_deref()?
+                .get(self.current_frame.get())
+                .map(|frame| &frame.registers)
+        })
+        .ok()
+    }
+
     /// Registers of the selected frame.
     ///
     /// Panics if no frames are loaded.
@@ -615,5 +632,36 @@ mod tests {
         target.step_out().expect("step_out failed");
         let live = ids.map(|id| read(target.process.get_registers(), id));
         assert_eq!(unwound, live);
+    }
+
+    #[test]
+    fn current_registers_is_none_without_frames() {
+        // Before the first unwind.
+        let stack = Stack::new();
+        assert!(stack.current_registers().is_none());
+        // After an unwind that found no frame, which is what happens when the
+        // PC is outside the main executable or the target has no DWARF.
+        *stack.frames.borrow_mut() = Some(Vec::new());
+        assert!(stack.current_registers().is_none());
+    }
+
+    #[test]
+    fn current_registers_follows_the_selected_frame() {
+        let target = launch_at("pet_cat");
+        let stack = &target.state.stack;
+        let selected_rip = || match stack
+            .current_registers()
+            .expect("no frames are loaded")
+            .get_register_value(RegisterId::rip)
+            .unwrap()
+        {
+            RegisterValue::U64(value) => value,
+            other => panic!("unexpected register value {other:?}"),
+        };
+        let innermost = selected_rip();
+        stack.up().unwrap();
+        assert_ne!(selected_rip(), innermost);
+        stack.down().unwrap();
+        assert_eq!(selected_rip(), innermost);
     }
 }

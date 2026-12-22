@@ -1483,7 +1483,12 @@ impl Registers {
         }
     }
 
-    pub(crate) fn is_undefined(&self, id: RegisterId) -> bool {
+    /// True if this frame has no known value for `id`. The unwinder marks a
+    /// register undefined when a CFI rule says so, for example the return
+    /// address in the outermost frame. [`Registers::get_register_value`] fails
+    /// for one of these, so a caller that prints registers checks this to tell
+    /// an undefined register from a failed read.
+    pub fn is_undefined(&self, id: RegisterId) -> bool {
         let info = register_info::get_register_info(id)
             .ok_or(anyhow!("Unexpected register id"))
             .unwrap();
