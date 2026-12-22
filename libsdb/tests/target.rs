@@ -630,3 +630,138 @@ fn function_signature_demangles_rust_symbols_without_the_hash() {
         Some("hello_sdb::main")
     );
 }
+
+#[test]
+fn function_name_at_address_reads_the_name_out_of_dwarf() {
+    let target = launch_fixture();
+    let (low, high) = function_range(&target, "entry_b");
+    assert_eq!(
+        target.function_name_at_address(low).as_deref(),
+        Some("entry_b")
+    );
+    // Any address in the body, not just the entry, names the same function.
+    let middle = VirtAddress::new((low.get() + high.get()) / 2);
+    assert_eq!(
+        target.function_name_at_address(middle).as_deref(),
+        Some("entry_b")
+    );
+}
+
+#[test]
+fn function_name_at_address_falls_back_to_the_elf_symbol_table_without_dwarf() {
+    let path = PathBuf::from(no_debug_fixture::no_debug_fixture_path());
+    let target =
+        Target::launch(&path, None, true, None).expect("failed to launch no_debug fixture");
+    assert!(
+        target.state.dwarf.is_none(),
+        "no_debug fixture should carry no DWARF info"
+    );
+
+    let add_name = CString::new("add").unwrap();
+    let add_symbol = target
+        .state
+        .elf
+        .get_symbols_with_name(&add_name)
+        .into_iter()
+        .next()
+        .expect("no_debug fixture's .symtab should still contain `add`");
+    let add_address = FileAddress::new(&target.state.elf, add_symbol.st_value as usize)
+        .to_virt_address()
+        .expect("`add`'s file address should map into the running process");
+
+    assert_eq!(
+        target.function_name_at_address(add_address).as_deref(),
+        Some("add")
+    );
+}
+
+#[test]
+fn function_name_at_address_is_none_outside_the_executable() {
+    let target = launch_fixture();
+    // Address 0 is in no ELF section, so it is in no function either.
+    assert_eq!(target.function_name_at_address(VirtAddress::new(0)), None);
+}
+
+/// Launches the stepping fixture and runs to the entry of `function`.
+fn launch_step_fixture_at(function: &str) -> Target {
+    let path = PathBuf::from(step_test_fixture::fixture_path());
+    let mut target = Target::launch(&path, None, true, None).expect("failed to launch");
+    target
+        .set_function_breakpoint(function)
+        .expect("failed to set breakpoint");
+    target.process.resume_process().expect("failed to resume");
+    target.process.wait_on_signal(None).expect("failed to wait");
+    target
+}
+
+/// The name a backtrace shows for each visible frame: the concrete function
+/// containing the frame's report address, plus the inlined function's own name
+/// for an inlined frame. This is what `print_backtrace` in the `sdb` binary
+/// prints, so these two tests pin down the content of a backtrace.
+fn frame_names(target: &Target) -> Vec<(String, Option<String>)> {
+    target
+        .state
+        .stack
+        .frames()
+        .iter()
+        .map(|frame| {
+            let name = target
+                .function_name_at_address(frame.backtrace_report_address())
+                .expect("every frame's report address should be inside a function");
+            let inlined_name = frame.is_inlined().then(|| {
+                target
+                    .state
+                    .dwarf
+                    .as_ref()
+                    .expect("fixture should carry DWARF info")
+                    .die_at(frame.function())
+                    .expect("frame's function DIE should resolve")
+                    .name()
+                    .expect("an inlined subroutine should have a name")
+            });
+            (name, inlined_name)
+        })
+        .collect()
+}
+
+fn expected_frame_names(frames: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    frames
+        .iter()
+        .map(|&(name, inlined)| (name.to_string(), inlined.map(str::to_string)))
+        .collect()
+}
+
+#[test]
+fn frame_report_addresses_name_the_functions_on_the_call_stack() {
+    let target = launch_step_fixture_at("pet_cat");
+    // `scratch_ears` is inlined into `pet_cat` and begins at the PC, so it is
+    // hidden and does not appear. `main`'s caller is in libc, where the
+    // unwind stops.
+    assert_eq!(
+        frame_names(&target),
+        expected_frame_names(&[("pet_cat", None), ("find_happiness", None), ("main", None),])
+    );
+}
+
+#[test]
+fn inlined_frames_name_both_the_inlined_call_and_the_function_holding_it() {
+    let mut target = launch_step_fixture_at("nested_inline_scenario");
+    // `outer`, `middle` and `inner` are inlined into `nested_inline_scenario`
+    // and all begin at the same address, so at the entry they are all hidden.
+    // Each step in reveals one of them without running the inferior.
+    for _ in 0..3 {
+        target.step_in().expect("step_in failed");
+    }
+    assert_eq!(
+        frame_names(&target),
+        expected_frame_names(&[
+            // Every inlined frame reports the concrete function it was
+            // inlined into. Its own name is what tells them apart.
+            ("nested_inline_scenario", Some("inner")),
+            ("nested_inline_scenario", Some("middle")),
+            ("nested_inline_scenario", Some("outer")),
+            ("nested_inline_scenario", None),
+            ("main", None),
+        ])
+    );
+}

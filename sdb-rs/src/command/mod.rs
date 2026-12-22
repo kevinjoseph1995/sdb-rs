@@ -78,6 +78,7 @@ pub enum CommandCategory {
     Catchpoint(CatchpointCategory),
     Up,
     Down,
+    Backtrace,
 }
 
 use BreakpointCommandCategory::*;
@@ -151,6 +152,14 @@ const COMMAND_METADATA_LIST: &[CommandMetadata] = &[
         "Select the stack frame below the current one",
         [],
         Some(Down),
+        None,
+        []
+    ),
+    cmd!(
+        ["backtrace", "bt"],
+        "Print the call stack, innermost frame first",
+        [],
+        Some(Backtrace),
         None,
         []
     ),

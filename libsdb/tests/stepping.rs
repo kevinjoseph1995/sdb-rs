@@ -67,7 +67,9 @@ fn step_in_enters_a_function_past_its_prologue() {
 #[test]
 fn step_in_walks_into_an_inlined_function_without_moving_the_pc() {
     let mut target = launch_at_main();
-    target.step_in().expect("step_in into find_happiness failed");
+    target
+        .step_in()
+        .expect("step_in into find_happiness failed");
     target.step_in().expect("step_in into pet_cat failed");
     // `scratch_ears` begins at the first instruction past `pet_cat`'s prologue,
     // so the PC sits on the start of the inlined frame, one level deep.
@@ -83,7 +85,9 @@ fn step_in_walks_into_an_inlined_function_without_moving_the_pc() {
 #[test]
 fn step_out_leaves_the_inlined_function_then_each_caller() {
     let mut target = launch_at_main();
-    target.step_in().expect("step_in into find_happiness failed");
+    target
+        .step_in()
+        .expect("step_in into find_happiness failed");
     target.step_in().expect("step_in into pet_cat failed");
     target.step_in().expect("step_in into scratch_ears failed");
     let pc = target.process.get_pc().unwrap();
@@ -98,7 +102,9 @@ fn step_out_leaves_the_inlined_function_then_each_caller() {
     assert_eq!(function_name(&target), "find_happiness()");
 
     // Out of `find_happiness`: back in `main`.
-    target.step_out().expect("step_out of find_happiness failed");
+    target
+        .step_out()
+        .expect("step_out of find_happiness failed");
     assert_eq!(function_name(&target), "main");
 }
 
@@ -254,7 +260,9 @@ fn step_in_through_an_inlined_function_reaches_its_callee() {
     let mut target = launch_at("inline_with_call_scenario");
     assert_eq!(target.state.stack.get_inline_height(), 1);
 
-    target.step_in().expect("step_in into the inline frame failed");
+    target
+        .step_in()
+        .expect("step_in into the inline frame failed");
     assert_eq!(target.state.stack.get_inline_height(), 0);
 
     target.step_in().expect("step_in into leaf failed");

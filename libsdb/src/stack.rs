@@ -82,7 +82,6 @@ pub struct Stack {
 ///
 /// This holds no borrow of `Dwarf`. The function is stored as a [`DieRef`]
 /// and resolved with `Dwarf::die_at` when needed.
-#[allow(dead_code)]
 pub struct StackFrame {
     /// Registers as they were while this frame ran. For frame 0 these are the
     /// live registers. For callers they are rebuilt by the unwinder.
@@ -115,6 +114,30 @@ impl StackFrame {
     /// [`StackFrame::function`] to `Dwarf::source_location_file` for a path.
     pub fn location(&self) -> Option<&SourceLocation> {
         self.location.as_ref()
+    }
+
+    /// The address to show for this frame in a backtrace.
+    ///
+    /// Frame 0 reports the start of the line the PC is on. Every other frame
+    /// reports where the call it is waiting on begins: the start of the line
+    /// that holds the call for a physical frame, and the first instruction of
+    /// the inlined code for an inlined one. None of these is the exact resume
+    /// point, which is on the frame's registers instead.
+    pub fn backtrace_report_address(&self) -> VirtAddress {
+        self.backtrace_report_address
+    }
+
+    /// True if this frame is a `DW_TAG_inlined_subroutine`: a call the
+    /// compiler inlined, which owns no stack memory of its own and shares the
+    /// registers of the physical frame it sits in.
+    pub fn is_inlined(&self) -> bool {
+        self.is_inlined
+    }
+
+    /// Registers as they were while this frame ran. For frame 0 these are the
+    /// live registers; for a caller they are the unwinder's reconstruction.
+    pub fn registers(&self) -> &Registers {
+        &self.registers
     }
 }
 

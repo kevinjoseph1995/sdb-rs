@@ -904,6 +904,51 @@ impl Target {
         Some(demangled.unwrap_or_else(|| name.to_string()))
     }
 
+    /// The plain name of the function containing `address`, e.g. `pet_cat`.
+    /// `None` if nothing names it.
+    ///
+    /// DWARF comes first: the `DW_AT_name` of the `DW_TAG_subprogram` whose
+    /// ranges cover `address`. That names a function the symbol table may
+    /// not, such as a `static` one, and it is the name as written in the
+    /// source rather than a mangled symbol. Without DWARF for the address,
+    /// this falls back to the ELF symbol table, taking the name of the
+    /// `STT_FUNC` symbol that contains it.
+    ///
+    /// Inlined calls are not considered. The DWARF lookup matches only
+    /// concrete subprograms, so an address inside inlined code is named after
+    /// the function the code was inlined into. Use
+    /// [`crate::stack::StackFrame::function`] where the inlined name is
+    /// wanted.
+    ///
+    /// Unlike [`Target::function_signature_at`] this is the bare name with no
+    /// parameter list, and it is not demangled.
+    pub fn function_name_at_address(&self, address: VirtAddress) -> Option<String> {
+        let file_address = address.to_file_address(&self.state.elf)?;
+        let dwarf_name = self
+            .state
+            .dwarf
+            .as_ref()
+            .and_then(|dwarf| dwarf.function_containing_address(file_address))
+            .and_then(|function| function.name());
+        if let Some(name) = dwarf_name {
+            return Some(name);
+        }
+        let symbol = self.state.elf.get_symbol_containing_address(file_address)?;
+        // The low nibble of `st_info` is the symbol type. Anything but a
+        // function (a data object, a section, a file) does not name one.
+        if symbol.st_info & 0xf != elf::abi::STT_FUNC {
+            return None;
+        }
+        Some(
+            self.state
+                .elf
+                .get_string(symbol.st_name as usize)?
+                .to_str()
+                .ok()?
+                .to_string(),
+        )
+    }
+
     /// Takes `&TargetState` rather than `&self` so that, at call sites, the
     /// returned `Die`s (which borrow from `state.dwarf`) don't lock down the
     /// whole `Target` — callers still need `&mut self.process` afterwards to

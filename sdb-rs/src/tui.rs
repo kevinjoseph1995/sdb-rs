@@ -332,6 +332,89 @@ impl Application {
         Ok(Some((file.path(), location.line() as usize)))
     }
 
+    /// Prints the call stack, innermost visible frame first, marking the
+    /// selected frame with `*`:
+    ///
+    /// ```text
+    /// *[0]: 0x401146 pet_cat [inlined] scratch_ears
+    ///  [1]: 0x40115a find_happiness
+    ///  [2]: 0x401171 main
+    /// ```
+    ///
+    /// The address is the frame's backtrace report address, so frame 0 shows
+    /// the line the PC is on and every caller shows the call it is waiting on.
+    /// The name is the concrete function containing that address; an inlined
+    /// frame also shows the inlined function's own name, which is the one
+    /// written at the call site in the source.
+    ///
+    /// The hidden inline frames are left out, as are frames past the end of
+    /// the unwind: the walk stops at the first PC outside the executable, so
+    /// a backtrace usually ends at `main` rather than at `_start`.
+    ///
+    /// Addresses are yellow and function names green, matching the
+    /// disassembly and source listings. The selected frame's marker and name
+    /// are bold. `colored` leaves text plain when stdout is not a terminal or
+    /// `NO_COLOR` is set, so a piped or redirected backtrace carries no escape
+    /// codes.
+    fn print_backtrace(&self) -> Result<()> {
+        if self.target.process.get_state() != libsdb::process::ProcessHandleState::Stopped {
+            println!("The process is not stopped, so it has no call stack.");
+            return Ok(());
+        }
+        let stack = &self.target.state.stack;
+        let frames = stack.frames();
+        if frames.is_empty() {
+            println!("No stack frames: the program counter is outside the executable's code.");
+            return Ok(());
+        }
+        let selected = stack.current_frame_index();
+        for (index, frame) in frames.iter().enumerate() {
+            let address = frame.backtrace_report_address();
+            let name = self
+                .target
+                .function_name_at_address(address)
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let is_selected = index == selected;
+            // Bold is what sets the selected frame apart, so `*` reads as the
+            // marker it is even where the terminal's green and bright green
+            // look alike.
+            let paint_name = |name: &str| {
+                if is_selected {
+                    name.green().bold()
+                } else {
+                    name.green()
+                }
+            };
+            let marker = if is_selected {
+                "*".bold()
+            } else {
+                " ".normal()
+            };
+            let mut line = format!(
+                "{marker}[{index}]: {} {}",
+                address.to_string().yellow(),
+                paint_name(&name)
+            );
+            if frame.is_inlined() {
+                // `function_name_at_address` names the concrete function the
+                // call was inlined into, which is the same for every frame of
+                // this physical frame. The DIE carries the inlined function's
+                // own name, which is what distinguishes them.
+                let inlined_name = self
+                    .target
+                    .state
+                    .dwarf
+                    .as_ref()
+                    .and_then(|dwarf| dwarf.die_at(frame.function()).ok())
+                    .and_then(|die| die.name())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                line += &format!(" {} {}", "[inlined]".magenta(), paint_name(&inlined_name));
+            }
+            println!("{line}");
+        }
+        Ok(())
+    }
+
     fn handle_command(&mut self, command: Command) -> Result<()> {
         let last_in_chain = command
             .parsed_nodes
@@ -422,6 +505,7 @@ impl Application {
                 self.print_code_location()?;
                 Ok(())
             }
+            CommandCategory::Backtrace => self.print_backtrace(),
         }
     }
 
