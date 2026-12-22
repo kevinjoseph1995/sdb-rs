@@ -75,7 +75,7 @@ fn set_breakpoint(
             );
         }
     }
-    return Ok(());
+    Ok(())
 }
 
 fn format_addresses(addresses: &[VirtAddress]) -> String {

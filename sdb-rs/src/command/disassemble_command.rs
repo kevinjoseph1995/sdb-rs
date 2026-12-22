@@ -147,7 +147,7 @@ pub fn handle_command(command: &Command, process: &Process) -> Result<()> {
             .metadata
             .aliases
             .iter()
-            .any(|alias_arg| alias_arg.contains(&"address"))
+            .any(|alias_arg| alias_arg.contains("address"))
     }) {
         Some(ParsedOption { value, metadata }) => {
             if value.is_empty() {
@@ -174,7 +174,7 @@ pub fn handle_command(command: &Command, process: &Process) -> Result<()> {
             .metadata
             .aliases
             .iter()
-            .any(|alias_arg| alias_arg.contains(&"number"))
+            .any(|alias_arg| alias_arg.contains("number"))
     }) {
         Some(ParsedOption { value, metadata }) => {
             if value.is_empty() {

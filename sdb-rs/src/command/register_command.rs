@@ -72,10 +72,10 @@ impl RegisterCommandCategory {
             Ok(())
         } else {
             // Invalid command usage
-            return Err(anyhow::anyhow!(
+            Err(anyhow::anyhow!(
                 "Invalid command usage {}",
                 metadata.description
-            ));
+            ))
         }
     }
 

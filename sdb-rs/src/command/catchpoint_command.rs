@@ -41,7 +41,7 @@ impl SyscallCommandCategory {
                         } else {
                             return Err(anyhow::anyhow!("Invalid syscall number: {}", num));
                         }
-                    } else if let Some(syscall) = Sysno::from_str(&arg).ok() {
+                    } else if let Ok(syscall) = Sysno::from_str(&arg) {
                         syscalls_to_catch.push(syscall);
                     } else {
                         return Err(anyhow::anyhow!("Invalid syscall name or number: {}", arg));

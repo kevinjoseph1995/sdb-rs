@@ -405,7 +405,7 @@ const HELP_COMMAND_METADATA: CommandMetadata = CommandMetadata {
     name: "help",
     aliases: &["h", "help"],
     description: "Show help information for commands",
-    subcommands: &COMMAND_METADATA_LIST,
+    subcommands: COMMAND_METADATA_LIST,
     category: Some(Help),
     hint: None,
     options: &[],
@@ -516,7 +516,7 @@ fn try_consume_options<'a>(
             break; // No more options
         }
     }
-    return potential_options;
+    potential_options
 }
 
 /// A best effort to traverse the command tree and parse the input.
@@ -525,11 +525,7 @@ fn try_consume_options<'a>(
 /// This is useful for command completion and help commands.
 pub fn try_traverse_command_tree(input: &str) -> (Vec<PotentialParseChainNode>, Vec<String>) {
     let mut parse_chain = Vec::new();
-    let mut token_iterator = input
-        .trim_start()
-        .split_whitespace()
-        .map(|str| str.trim())
-        .peekable();
+    let mut token_iterator = input.split_whitespace().map(|str| str.trim()).peekable();
     let mut current_command_level = COMMAND_METADATA_LIST;
     loop {
         let current_token = match token_iterator.peek() {
@@ -563,10 +559,10 @@ pub fn try_traverse_command_tree(input: &str) -> (Vec<PotentialParseChainNode>, 
             current_command_level = command_metadata.subcommands;
         }
     }
-    return (
+    (
         parse_chain,
         token_iterator.map(String::from).collect::<Vec<String>>(),
-    );
+    )
 }
 
 fn validate_parse_chain(parse_chain: &[ParseChainNode]) -> Result<()> {
@@ -606,7 +602,7 @@ pub fn parse(input: &str) -> Result<Command> {
                 metadata: &HELP_COMMAND_METADATA,
                 parsed_options: Vec::new(),
             }],
-            args: rest.trim().split_whitespace().map(String::from).collect(),
+            args: rest.split_whitespace().map(String::from).collect(),
         });
     }
     let (potential_parse_chain, remaining_args) = try_traverse_command_tree(input);
@@ -629,8 +625,7 @@ fn handle_completions_for_commands(
     if partial_command_string.is_empty() {
         return commands
             .iter()
-            .map(|cmd| cmd.aliases)
-            .flatten()
+            .flat_map(|cmd| cmd.aliases)
             .cloned()
             .collect();
     }
@@ -677,9 +672,9 @@ pub fn get_completions(partial_command_string: &str) -> Vec<&'static str> {
     };
 
     if HELP_COMMAND_METADATA.aliases.contains(&first_token) {
-        return handle_completions_for_commands(rest, COMMAND_METADATA_LIST);
+        handle_completions_for_commands(rest, COMMAND_METADATA_LIST)
     } else {
-        return handle_completions_for_commands(partial_command_string, COMMAND_METADATA_LIST);
+        handle_completions_for_commands(partial_command_string, COMMAND_METADATA_LIST)
     }
 }
 
@@ -696,21 +691,20 @@ pub fn get_completions_with_function_names(
         .collect();
 
     let (parse_nodes, remaining_tokens) = try_traverse_command_tree(partial_command_string);
-    if remaining_tokens.len() <= 1 {
-        if let Some(last_node) = parse_nodes.last() {
-            if matches!(
-                last_node.metadata.category,
-                Some(Breakpoint(Set)) | Some(Breakpoint(SetHardware))
-            ) {
-                let partial_word = remaining_tokens.last().map(String::as_str).unwrap_or("");
-                candidates.extend(
-                    function_names
-                        .find_postfixes(partial_word.bytes())
-                        .into_iter()
-                        .cloned(),
-                );
-            }
-        }
+    if remaining_tokens.len() <= 1
+        && let Some(last_node) = parse_nodes.last()
+        && matches!(
+            last_node.metadata.category,
+            Some(Breakpoint(Set)) | Some(Breakpoint(SetHardware))
+        )
+    {
+        let partial_word = remaining_tokens.last().map(String::as_str).unwrap_or("");
+        candidates.extend(
+            function_names
+                .find_postfixes(partial_word.bytes())
+                .into_iter()
+                .cloned(),
+        );
     }
     candidates
 }
@@ -749,7 +743,7 @@ pub fn get_description_for_help(help_command: &Command) -> Result<String> {
             ));
         }
     }
-    return Ok(description);
+    Ok(description)
 }
 
 #[cfg(test)]
@@ -771,8 +765,7 @@ mod tests {
         assert!(
             COMMAND_METADATA_LIST
                 .iter()
-                .map(|cmd| cmd.aliases)
-                .flatten()
+                .flat_map(|cmd| cmd.aliases)
                 .filter(|alias| **alias == "help" || **alias == "h")
                 .count()
                 == 0

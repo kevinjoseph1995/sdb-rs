@@ -53,18 +53,15 @@ impl Hinter for CustomHelper {
             // If there are remaining tokens, we can't provide a hint
             return None;
         }
-        if let Some(last_char) = line.chars().last() {
-            if !last_char.is_whitespace() {
-                // If the last character is not whitespace, we can't provide a hint
-                return None;
-            }
+        if let Some(last_char) = line.chars().last()
+            && !last_char.is_whitespace()
+        {
+            // If the last character is not whitespace, we can't provide a hint
+            return None;
         }
-        let last_node = match parse_nodes.last() {
-            Some(n) => n,
-            None => return None,
-        };
+        let last_node = parse_nodes.last()?;
         // Option hinting
-        if last_node.metadata.options.len() > 0 {
+        if !last_node.metadata.options.is_empty() {
             // This command has options, so we can provide a hint
             let specified_options = &last_node.parsed_options;
             return Some(
@@ -84,13 +81,14 @@ impl Hinter for CustomHelper {
             );
         }
         // If the command itself has any hint, return that
-        if let Some(hint_list) = last_node.metadata.hint {
-            if remaining_tokens.len() < hint_list.len() && line.ends_with(char::is_whitespace) {
-                return Some(hint_list[remaining_tokens.len()..].join(" ").to_string());
-            }
+        if let Some(hint_list) = last_node.metadata.hint
+            && remaining_tokens.len() < hint_list.len()
+            && line.ends_with(char::is_whitespace)
+        {
+            return Some(hint_list[remaining_tokens.len()..].join(" ").to_string());
         }
         // Subcommand hinting
-        if last_node.metadata.subcommands.len() > 0 {
+        if !last_node.metadata.subcommands.is_empty() {
             // This command has subcommands, so we can provide a hint
             return Some(
                 last_node
@@ -102,7 +100,7 @@ impl Hinter for CustomHelper {
                     .join(" | "),
             );
         }
-        return None;
+        None
     }
 }
 
@@ -118,9 +116,9 @@ impl Completer for CustomHelper {
         let candidates = get_completions_with_function_names(line, &self.function_names);
         let white_space_pos = line[..pos].rfind(char::is_whitespace);
         if let Some(white_space_pos) = white_space_pos {
-            return Ok((white_space_pos + 1, candidates));
+            Ok((white_space_pos + 1, candidates))
         } else {
-            return Ok((0, candidates));
+            Ok((0, candidates))
         }
     }
 }
@@ -473,7 +471,7 @@ impl Application {
             }
             CommandCategory::Watchpoint(watchpoint_command_category) => watchpoint_command_category
                 .handle_command(
-                    &last_in_chain.metadata,
+                    last_in_chain.metadata,
                     command.args,
                     &mut self.target.process,
                 ),
