@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use crate::elf::Elf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VirtAddress {
     pub address: usize,
 }
@@ -71,12 +71,6 @@ impl std::ops::Sub<VirtAddress> for VirtAddress {
 
     fn sub(self, rhs: VirtAddress) -> Self::Output {
         VirtAddress::new(self.address - rhs.address)
-    }
-}
-
-impl PartialOrd for VirtAddress {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.address.partial_cmp(&other.address)
     }
 }
 
