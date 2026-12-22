@@ -650,8 +650,13 @@ mod tests {
         let ids = [RegisterId::rip, RegisterId::rsp, RegisterId::rbp];
 
         let mut target = launch_at("pet_cat");
+        // The caller of the innermost visible frame, which is where `step_out`
+        // lands. Selecting it is the only way to read its registers, so put
+        // the selection back before stepping: `step_out` leaves the selected
+        // frame, not always the innermost one.
         target.state.stack.up().unwrap();
         let unwound = ids.map(|id| read(&target.state.stack.regs(), id));
+        target.state.stack.down().unwrap();
         target.step_out().expect("step_out failed");
         let live = ids.map(|id| read(target.process.get_registers(), id));
         assert_eq!(unwound, live);

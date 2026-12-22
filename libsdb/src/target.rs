@@ -9,7 +9,7 @@ use crate::dwarf_constants::{DwAt, DwTag};
 use crate::elf::Elf64_Sym;
 use crate::language::SourceLanguage;
 use crate::process::{BreakpointId, StopPointId, StopReason, TrapType};
-use crate::register_info::RegisterValue;
+use crate::register_info::{RegisterId, RegisterValue};
 use crate::stack::Stack;
 use crate::{address::VirtAddress, dwarf::Dwarf, elf::Elf, process::Process};
 use anyhow::{Context, Result, anyhow};
@@ -434,7 +434,21 @@ impl Target {
         }
     }
 
-    ///  It should make the process run up until the return address of the currently executing function.
+    /// Run the inferior until the function the selected frame is in returns.
+    ///
+    /// An inlined frame has no return address of its own. Its code ends at its
+    /// high PC, so running there leaves it.
+    ///
+    /// A physical frame resumes at the `rip` the unwinder rebuilt for its
+    /// caller. That address is right wherever the PC is, a function's entry
+    /// instruction included, where `rbp` still holds the caller's frame
+    /// pointer.
+    ///
+    /// One run to that address is not always enough. Every active frame of a
+    /// recursive function shares a return address, so the first stop there can
+    /// be a deeper frame returning into the frame we are leaving. The run
+    /// repeats until the stack is shorter than it was. Any other stop - a
+    /// breakpoint, a signal, an exit - ends the step and is reported as it is.
     pub fn step_out(&mut self) -> Result<StopReason> {
         let stack = &self.state.stack;
         let inline_stack = stack.inline_stack_at_pc(&self.state, &self.process)?;
@@ -451,31 +465,79 @@ impl Target {
                 .to_virt_address()
                 .ok_or(anyhow!("Failed to get return address"))?;
             return self.process.run_until_address(return_address);
-        } else {
-            let frame_pointer: usize = match self
-                .process
-                .get_registers()
-                .get_register_value(crate::register_info::RegisterId::rbp)?
-            {
-                RegisterValue::U64(value) => value as usize,
-                _ => {
-                    return Err(anyhow!("Failed to get register value of rbp"));
-                }
-            };
-            let return_address = VirtAddress {
-                address: usize::from_le_bytes(
-                    self.process.read_memory(
-                        VirtAddress {
-                            address: frame_pointer + 8,
-                        },
-                        8,
-                    )?[..8]
-                        .try_into()
-                        .unwrap(),
-                ),
-            };
-            return self.process.run_until_address(return_address);
         }
+
+        // Where the caller resumes, and how deep the stack is now. The borrow
+        // of the frame list ends with this block: resuming the inferior
+        // unwinds again, which takes the list mutably.
+        let caller = {
+            let frames = stack.frames();
+            match frames.get(stack.current_frame_index() + 1) {
+                Some(caller) => {
+                    let RegisterValue::U64(return_address) =
+                        caller.registers().get_register_value(RegisterId::rip)?
+                    else {
+                        return Err(anyhow!("Unexpected register value type for rip"));
+                    };
+                    Some((VirtAddress::new(return_address as usize), frames.len()))
+                }
+                // The unwinder has no caller for the selected frame: either it
+                // found no frames at all, or that frame is the outermost one
+                // it reached.
+                None => None,
+            }
+        };
+        let Some((return_address, frame_count)) = caller else {
+            return self.step_out_via_frame_pointer();
+        };
+
+        loop {
+            let reason = self.process.run_until_address(return_address)?;
+            // Stopped for something other than arriving at the return address.
+            if !reason.is_step() {
+                return Ok(reason);
+            }
+            // A frame is gone, so this stop is in the caller rather than in a
+            // deeper frame of a recursive function returning to the same
+            // address.
+            if self.state.stack.frames().len() < frame_count {
+                return Ok(reason);
+            }
+        }
+    }
+
+    /// Run the inferior until the current function returns, taking the return
+    /// address from the frame pointer: the `push rbp` of a standard prologue
+    /// leaves it at `rbp + 8`.
+    ///
+    /// This is the fallback for a stop the unwinder cannot walk: a binary with
+    /// no debug info, a PC outside the main executable, or the outermost frame
+    /// of a backtrace that ended at one of those. It holds only where the
+    /// current function has already set `rbp` up, so not on its first
+    /// instructions, and only in code the compiler built with a frame pointer.
+    /// It also ignores which frame the user has selected.
+    fn step_out_via_frame_pointer(&mut self) -> Result<StopReason> {
+        let RegisterValue::U64(frame_pointer) = self
+            .process
+            .get_registers()
+            .get_register_value(RegisterId::rbp)?
+        else {
+            return Err(anyhow!("Unexpected register value type for rbp"));
+        };
+        let saved = frame_pointer
+            .checked_add(8)
+            .context("Frame pointer is at the top of the address space")?;
+        let bytes = self
+            .process
+            .read_memory(VirtAddress::new(saved as usize), 8)?;
+        let return_address = u64::from_le_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("Short read of the saved return address"))?,
+        );
+        self.process
+            .run_until_address(VirtAddress::new(return_address as usize))
     }
 
     pub fn line_entry_at_pc(&self) -> Result<Option<LineTableEntry<'_>>> {

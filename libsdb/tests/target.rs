@@ -143,8 +143,8 @@ fn test_step_out_returns_to_caller() {
     let sum_b_range = function_range(&target, "sum_b");
     run_to_entry_b(&mut target, entry_b_range.0);
 
-    // Step into sum_b's outermost invocation (past its prologue, so its
-    // frame pointer is set up) before testing step_out from inside it.
+    // Step into sum_b's outermost invocation before testing step_out from
+    // inside it.
     step_in_until_in_range(&mut target, sum_b_range);
 
     let reason = target.step_out().expect("step_out failed");

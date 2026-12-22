@@ -338,12 +338,44 @@ fn step_over_a_call_that_returns_to_a_shared_address_in_a_recursive_function() {
 }
 
 #[test]
-#[ignore = "bug: step_out stops at the shared return address in a deeper recursive frame"]
 fn step_out_of_a_recursive_call_returns_to_the_immediate_caller() {
-    let mut target = launch_at("recurse");
-    // `recurse(2)`, called from `recursion_scenario`.
+    let mut target = launch_fixture();
+    let (breakpoint, _) = target
+        .set_function_breakpoint("recurse")
+        .expect("failed to set breakpoint on recurse");
+    // The first hit is `recurse(2)`, called from `recursion_scenario`; the
+    // second is `recurse(1)`, called from `recurse(2)`.
+    resume_to_breakpoint(&mut target);
+    resume_to_breakpoint(&mut target);
+    // Otherwise the step below stops at this breakpoint in `recurse(0)`.
+    target
+        .remove_breakpoint(breakpoint)
+        .expect("failed to remove the breakpoint on recurse");
+
+    // `recurse(0)` returns to the same address `recurse(1)` does, so the first
+    // arrival there is still inside the frame being left. The caller's frame
+    // pointer tells the two apart.
+    let depth = target.state.stack.frames().len();
+    let caller_rbp = {
+        let stack = &target.state.stack;
+        stack.up().expect("recurse(1) has no caller frame");
+        let rbp = match stack
+            .regs()
+            .get_register_value(RegisterId::rbp)
+            .expect("failed to read the caller's rbp")
+        {
+            RegisterValue::U64(value) => value,
+            other => panic!("unexpected rbp value {other:?}"),
+        };
+        stack.down().expect("failed to reselect recurse(1)");
+        rbp
+    };
+
     target.step_out().expect("step_out failed");
-    assert_eq!(function_name(&target), "recursion_scenario()");
+    assert_eq!(function_name(&target), "recurse(int)");
+    assert_eq!(current_line(&target), line_of("recurse_call"));
+    assert_eq!(rbp(&target), caller_rbp, "stopped in a different frame");
+    assert_eq!(target.state.stack.frames().len(), depth - 1);
 }
 
 #[test]
@@ -457,7 +489,6 @@ fn step_over_onto_a_breakpoint_does_not_report_it_twice() {
 }
 
 #[test]
-#[ignore = "bug: step_out reads rbp before the prologue has set it up, so it returns to the caller's caller"]
 fn step_out_at_a_function_entry_returns_to_the_caller() {
     let mut target = launch_at("breakpoint_in_callee_scenario");
     // Break on `leaf`'s very first instruction, before `push rbp`, so rbp is

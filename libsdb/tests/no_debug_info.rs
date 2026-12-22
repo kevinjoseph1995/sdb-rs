@@ -88,10 +88,10 @@ fn step_over_fails_cleanly_without_dwarf() {
     );
 }
 
-/// `step_out` doesn't actually need DWARF for the common case: it walks the
-/// return address off the current frame pointer (`rbp + 8`) rather than
-/// consulting the inline-frame stack, so it should keep working even on a
-/// binary with no debug info at all.
+/// `step_out` normally takes the return address from the unwinder, which needs
+/// DWARF. With none there are no frames to read it off, so it falls back to
+/// walking the return address off the current frame pointer (`rbp + 8`) and
+/// keeps working on a binary with no debug info at all.
 #[test]
 fn step_out_still_works_without_dwarf() {
     let path = PathBuf::from(no_debug_fixture::no_debug_fixture_path());
