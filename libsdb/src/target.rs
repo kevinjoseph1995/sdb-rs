@@ -348,13 +348,42 @@ impl Target {
     /// it stopped for any other reason — a breakpoint, a signal, an exit, or
     /// landing somewhere other than `target`. In the `Break` case the step-over
     /// is over and `reason` should be handed back to the caller verbatim.
+    ///
+    /// Arriving at `target` is not on its own enough. A recursive function
+    /// reaches the same address once per active frame, so a callee of the
+    /// frame being stepped in returns to the address we are waiting at. The
+    /// stack pointer tells the two apart: x86-64 stacks grow down, so a deeper
+    /// frame's `rsp` is below the one we started with. The run repeats until
+    /// the stack is no deeper than it was.
+    ///
+    /// `step_out` does this by frame count instead. Here the stack pointer is
+    /// the better measure: a step-over crosses in and out of inlined code,
+    /// which changes how many frames the unwinder reports without the physical
+    /// stack moving at all.
     fn run_over_to(&mut self, target: VirtAddress) -> Result<ControlFlow<StopReason, StopReason>> {
-        let reason = self.process.run_until_address(target)?;
-        if reason.is_step() && self.process.get_pc()? == target {
-            Ok(ControlFlow::Continue(reason))
-        } else {
-            Ok(ControlFlow::Break(reason))
+        let start_stack_pointer = self.stack_pointer()?;
+        loop {
+            let reason = self.process.run_until_address(target)?;
+            if !reason.is_step() || self.process.get_pc()? != target {
+                return Ok(ControlFlow::Break(reason));
+            }
+            if self.stack_pointer()? >= start_stack_pointer {
+                return Ok(ControlFlow::Continue(reason));
+            }
         }
+    }
+
+    /// The inferior's stack pointer, which identifies the frame it is stopped
+    /// in: a deeper frame's is lower.
+    fn stack_pointer(&self) -> Result<u64> {
+        let RegisterValue::U64(stack_pointer) = self
+            .process
+            .get_registers()
+            .get_register_value(RegisterId::rsp)?
+        else {
+            return Err(anyhow!("Unexpected register value type for rsp"));
+        };
+        Ok(stack_pointer)
     }
 
     /// Step over one source line.

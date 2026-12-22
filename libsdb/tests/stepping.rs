@@ -325,11 +325,18 @@ fn step_over_a_loop_revisits_the_body_then_exits() {
 }
 
 #[test]
-#[ignore = "bug: step_over stops at the shared return site in a deeper recursive frame"]
 fn step_over_a_call_that_returns_to_a_shared_address_in_a_recursive_function() {
-    let mut target = launch_at("recurse");
-    // First hit is `recurse(2)`; stepping over the recursive call must not
+    let mut target = launch_fixture();
+    let (breakpoint, _) = target
+        .set_function_breakpoint("recurse")
+        .expect("failed to set breakpoint on recurse");
+    // The first hit is `recurse(2)`; stepping over its recursive call must not
     // stop in a deeper frame that returns to the same address.
+    resume_to_breakpoint(&mut target);
+    // Otherwise the step below stops at this breakpoint in `recurse(1)`.
+    target
+        .remove_breakpoint(breakpoint)
+        .expect("failed to remove the breakpoint on recurse");
     let frame = rbp(&target);
     step_over_until_line(&mut target, "recurse_call", 3);
     target.step_over().expect("step_over failed");
