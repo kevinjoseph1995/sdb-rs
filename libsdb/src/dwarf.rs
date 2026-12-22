@@ -327,8 +327,6 @@ pub(crate) struct CallFrameInformation {
 }
 
 struct CommonInformationEntry {
-    /// The byte size of this CIE, including the length field itself.
-    length: u32,
     /// Tunes the behavior of certain CFI instructions.
     code_alignment_factor: u64,
     /// Tunes the behavior of certain CFI instructions.
@@ -341,8 +339,6 @@ struct CommonInformationEntry {
 
 /// A view of one FDE. It borrows from the ELF and is built on demand, never stored.
 struct FrameDescriptionEntry<'e> {
-    /// The byte size of this FDE, including the length field itself.
-    length: u32,
     cie: Rc<CommonInformationEntry>,
     initial_location: FileAddress<'e>,
     address_range: u64,
@@ -479,31 +475,6 @@ impl Dwarf {
         let mut cursor = Cursor::new(cu_data);
         cursor.increment_cursor_by(die_ref.offset);
         parse_die_raw(&mut cursor, self, die_ref.cu_index, abbrev_table)
-    }
-
-    /// Parses the FDE whose PC range contains `pc`. Returns `Ok(None)` when no
-    /// FDE covers `pc`.
-    ///
-    /// The lookup always uses the `.eh_frame_hdr` binary search table. It never
-    /// scans `.eh_frame` linearly. `Dwarf::new` fails when the header is
-    /// missing, so a `Dwarf` always has one. `Err` means malformed CFI data or a
-    /// missing `.eh_frame` section.
-    fn fde_at(&self, pc: FileAddress<'_>) -> Result<Option<FrameDescriptionEntry<'_>>> {
-        let elf = self.elf();
-        let Some(fde_offset) = self.cfi.eh_hdr.fde_offset_for_pc(elf, pc)? else {
-            return Ok(None);
-        };
-        let mut cursor = Cursor::new(eh_frame_section(elf)?);
-        cursor.increment_cursor_by(fde_offset);
-        let fde = parse_fde(&self.cfi, elf, &mut cursor)?;
-        // The search table finds the last FDE starting at or before `pc`.
-        // `pc` can still fall in a gap after that FDE's range ends.
-        let start = fde.initial_location.address as u64;
-        if (pc.address as u64) < start.saturating_add(fde.address_range) {
-            Ok(Some(fde))
-        } else {
-            Ok(None)
-        }
     }
 
     fn get_abbrev_table(&self, offset: usize) -> Result<Rc<AbbrevTable>> {
@@ -2331,7 +2302,13 @@ impl<'l, 'elf> Iterator for LineTableIterator<'l, 'elf> {
 fn parse_cie(cursor: &mut Cursor<'_>) -> Result<CommonInformationEntry> {
     let start = cursor.position();
     let length = cursor.read_u32()? + 4u32;
+    // In `.eh_frame` the CIE id is always 0; `.debug_frame` uses 0xffffffff.
+    // A CIE is only ever reached by following an FDE's CIE pointer backwards,
+    // so a nonzero value here means that pointer did not land on a CIE.
     let id = cursor.read_u32()?;
+    if id != 0 {
+        return Err(anyhow!("Invalid CIE id {id:#x} in .eh_frame, expected 0"));
+    }
     let version = cursor.read_u8()?;
     match version {
         1 | 3 | 4 => {}
@@ -2358,6 +2335,16 @@ fn parse_cie(cursor: &mut Cursor<'_>) -> Result<CommonInformationEntry> {
     } else {
         cursor.uleb128()?
     };
+    // `execute_unwind_rules` recovers the caller's PC from the rule for DWARF
+    // register 16, which is rip and the return address column on x86-64. A CIE
+    // naming a different column would apply that rule to some other register
+    // and leave rip holding the callee's value, so reject it rather than
+    // returning a wrong caller PC.
+    if return_address_register != 16 {
+        return Err(anyhow!(
+            "Unsupported CIE return address register {return_address_register}, expected 16"
+        ));
+    }
     let mut fde_pointer_encoding: u8 = DwEhPe::Udata8 as u8 | DwEhPe::Absptr as u8;
     for char in augmentation.to_bytes() {
         match char {
@@ -2396,7 +2383,6 @@ fn parse_cie(cursor: &mut Cursor<'_>) -> Result<CommonInformationEntry> {
     }
     let fde_has_augmentation = !augmentation.is_empty();
     return Ok(CommonInformationEntry {
-        length,
         code_alignment_factor,
         data_alignment_factor,
         fde_has_augmentation,
@@ -2453,7 +2439,6 @@ fn parse_eh_frame_pointer_with_base(
 }
 
 fn parse_eh_frame_pointer(
-    elf: &Elf,
     cursor: &mut Cursor<'_>,
     encoding: u8,
     pc: u64,
@@ -2495,6 +2480,38 @@ impl CallFrameInformation {
         Ok(cie)
     }
 
+    /// Parses the FDE whose PC range contains `pc`. Returns `Ok(None)` when no
+    /// FDE covers `pc`. `elf` must be the ELF `pc` belongs to.
+    ///
+    /// The lookup always uses the `.eh_frame_hdr` binary search table. It never
+    /// scans `.eh_frame` linearly. `Dwarf::new` fails when the header is
+    /// missing, so a `Dwarf` always has one. `Err` means malformed CFI data or a
+    /// missing `.eh_frame` section.
+    fn fde_at<'e>(
+        &self,
+        elf: &'e Elf,
+        pc: FileAddress<'e>,
+    ) -> Result<Option<FrameDescriptionEntry<'e>>> {
+        let Some(fde_offset) = self.eh_hdr.fde_offset_for_pc(elf, pc)? else {
+            return Ok(None);
+        };
+        // `parse_fde` needs a cursor over the whole section, because it
+        // follows the FDE's pointer back to its CIE.
+        let mut cursor = Cursor::new(eh_frame_section(elf)?);
+        cursor.increment_cursor_by(fde_offset);
+        let fde = parse_fde(self, elf, &mut cursor)?;
+        // The search table finds the last FDE starting at or before `pc`, so
+        // `pc` should not precede the range. It can still fall in a gap after
+        // that FDE's range ends.
+        let start = fde.initial_location.address as u64;
+        let end = start.saturating_add(fde.address_range);
+        if (start..end).contains(&(pc.address as u64)) {
+            Ok(Some(fde))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Unwinds one frame. `pc` is a file address so we know which ELF it
     /// belongs to (needed for shared libraries later). Fills in the CFA on
     /// `regs` and returns the register set for the caller's frame.
@@ -2505,23 +2522,14 @@ impl CallFrameInformation {
         regs: &mut Registers,
     ) -> Result<Registers> {
         let elf = pc.elf_handle;
-        let fde_offset = self
-            .eh_hdr
-            .fde_offset_for_pc(elf, pc)?
+        let fde = self
+            .fde_at(elf, pc)?
             .ok_or_else(|| anyhow!("No unwind information at PC"))?;
         let eh_frame_bytes = eh_frame_section(elf)?;
-        // `parse_fde` needs a cursor over the whole section, because it
-        // follows the FDE's pointer back to its CIE.
-        let mut cursor = Cursor::new(eh_frame_bytes);
-        cursor.increment_cursor_by(fde_offset);
-        let fde = parse_fde(self, elf, &mut cursor)?;
-        if pc < fde.initial_location || pc >= (fde.initial_location + fde.address_range as usize) {
-            return Err(anyhow!("No unwind information at PC"));
-        }
         let mut context =
             UnwindContext::new(elf, Cursor::new(fde.cie.instructions(eh_frame_bytes)));
         while !context.cursor.is_at_end() {
-            execute_cfi_instruction(elf, &fde, &mut context, pc)?;
+            execute_cfi_instruction(elf, &fde, &mut context)?;
         }
         // After the loop terminates, ctx.register_rules will store the current set
         // of register rules, so we copy it into the ctx.cie_register_rules field to save
@@ -2531,7 +2539,7 @@ impl CallFrameInformation {
         context.location = fde.initial_location;
 
         while !context.cursor.is_at_end() && context.location <= pc {
-            execute_cfi_instruction(elf, &fde, &mut context, pc)?;
+            execute_cfi_instruction(elf, &fde, &mut context)?;
         }
         execute_unwind_rules(&context, regs, proc)
     }
@@ -2567,7 +2575,6 @@ fn parse_fde<'e>(
     // "initial_location" is the start address of the PC range that this FDE covers — the first machine instruction the FDE's unwinding rules apply to.
     let current_file_offset = (eh_frame_sh_offset + cursor.position()) as u64;
     let initial_location_addr = parse_eh_frame_pointer(
-        elf,
         cursor,
         cie.fde_pointer_encoding,
         current_file_offset,
@@ -2594,7 +2601,6 @@ fn parse_fde<'e>(
         .ok_or_else(|| anyhow!("FDE instructions extend past .eh_frame"))?;
 
     Ok(FrameDescriptionEntry {
-        length: length as u32,
         cie,
         initial_location,
         address_range,
@@ -2609,7 +2615,14 @@ fn eh_frame_hdr_section(elf: &Elf) -> Result<&[u8]> {
 
 fn parse_eh_hdr(elf: &Elf) -> Result<EhHdr> {
     let mut cursor = Cursor::new(eh_frame_hdr_section(elf)?);
+    // Version 1 is the only defined `.eh_frame_hdr` version, and the field
+    // layout below assumes it.
     let version = cursor.read_u8()?;
+    if version != 1 {
+        return Err(anyhow!(
+            "Invalid .eh_frame_hdr version {version}, expected 1"
+        ));
+    }
     let eh_frame_ptr_enc = cursor.read_u8()?;
     let fde_count_enc = cursor.read_u8()?;
     let table_enc = cursor.read_u8()?;
@@ -2655,7 +2668,6 @@ impl EhHdr {
             let mut cursor = Cursor::new(&table[table_start + mid * row_size..]);
             let current_file_offset = (eh_hdr_sh_offset + table_start + mid * row_size) as u64;
             let entry_address = parse_eh_frame_pointer(
-                elf,
                 &mut cursor,
                 self.encoding,
                 current_file_offset,
@@ -2678,7 +2690,6 @@ impl EhHdr {
         let mut cursor = Cursor::new(&table[fde_ptr_start..]);
         let fde_ptr_file_offset = (eh_hdr_sh_offset + fde_ptr_start) as u64;
         let fde_file_offset = parse_eh_frame_pointer(
-            elf,
             &mut cursor,
             self.encoding,
             fde_ptr_file_offset,
@@ -2769,7 +2780,6 @@ fn execute_cfi_instruction<'elf>(
     elf: &'elf Elf,
     fde: &FrameDescriptionEntry<'elf>,
     ctx: &mut UnwindContext<'elf>,
-    pc: FileAddress<'elf>,
 ) -> Result<()> {
     let cie = &*(fde.cie);
     let current = &mut ctx.cursor;
@@ -2826,7 +2836,6 @@ fn execute_cfi_instruction<'elf>(
             let section_offset =
                 current.bytes.as_ptr().addr() - eh_frame.as_ptr().addr() + current.position();
             let location = parse_eh_frame_pointer(
-                elf,
                 current,
                 cie.fde_pointer_encoding,
                 section_address + section_offset as u64,
@@ -3609,7 +3618,8 @@ mod tests {
         let (elf, dwarf) = load_cfi_fixture();
         let main = main_address(&elf) as u64;
         let fde = dwarf
-            .fde_at(FileAddress::new(&elf, main as usize))
+            .cfi
+            .fde_at(&elf, FileAddress::new(&elf, main as usize))
             .expect("fde_at failed")
             .expect("should find an FDE for main");
 
@@ -3627,14 +3637,14 @@ mod tests {
         let eh_frame = eh_frame_section(&elf).expect(".eh_frame should exist");
         assert!(fde.cie.instructions.end <= eh_frame.len());
         assert!(!fde.cie.instructions(eh_frame).is_empty());
-        assert!(fde.length > 0);
     }
 
     #[test]
     fn fde_at_returns_none_before_first_entry() {
         let (elf, dwarf) = load_cfi_fixture();
         let fde = dwarf
-            .fde_at(FileAddress::new(&elf, 0))
+            .cfi
+            .fde_at(&elf, FileAddress::new(&elf, 0))
             .expect("fde_at failed");
         assert!(fde.is_none());
     }
@@ -3644,13 +3654,15 @@ mod tests {
         let (elf, dwarf) = load_cfi_fixture();
         let main = main_address(&elf);
         let fde = dwarf
-            .fde_at(FileAddress::new(&elf, main))
+            .cfi
+            .fde_at(&elf, FileAddress::new(&elf, main))
             .expect("fde_at failed")
             .expect("should find an FDE for main");
         // Parsing the same FDE again resolves its CIE from the cache, so both
         // handles point to the same allocation.
         let again = dwarf
-            .fde_at(FileAddress::new(&elf, main))
+            .cfi
+            .fde_at(&elf, FileAddress::new(&elf, main))
             .expect("fde_at failed")
             .expect("should find an FDE for main");
         assert!(Rc::ptr_eq(&fde.cie, &again.cie));
