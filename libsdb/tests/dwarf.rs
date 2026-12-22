@@ -5,12 +5,7 @@ use libsdb::{
     elf::Elf,
 };
 use std::{
-    collections::HashMap,
-    ffi::{CStr, OsStr},
-    path::PathBuf,
-    rc::Rc,
-    sync::LazyLock,
-    thread::LocalKey,
+    collections::HashMap, ffi::OsStr, path::PathBuf, rc::Rc, sync::LazyLock, thread::LocalKey,
 };
 
 fn get_test_fixture() -> &'static LocalKey<Dwarf> {

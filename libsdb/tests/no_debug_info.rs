@@ -1,9 +1,5 @@
 use libsdb::{dwarf::Dwarf, elf::Elf, register_info::RegisterId, target::Target};
-use std::{
-    ffi::{CStr, CString},
-    path::PathBuf,
-    rc::Rc,
-};
+use std::{ffi::CString, path::PathBuf, rc::Rc};
 
 // These tests exercise the "no debug symbols" paths that `dwarf_fixture`-based
 // tests never touch. `no_debug_fixture` (see `tools/no_debug_fixture`) compiles
