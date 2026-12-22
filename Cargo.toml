@@ -12,5 +12,6 @@ members = [
     "tools/overload_fixture",
     "tools/no_debug_fixture",
     "tools/step_test_fixture",
+    "tools/nested_inline_fixture",
 ]
 default-members = ["sdb-rs"]

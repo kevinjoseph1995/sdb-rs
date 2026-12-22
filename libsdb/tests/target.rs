@@ -684,7 +684,12 @@ fn function_name_at_address_is_none_outside_the_executable() {
 
 /// Launches the stepping fixture and runs to the entry of `function`.
 fn launch_step_fixture_at(function: &str) -> Target {
-    let path = PathBuf::from(step_test_fixture::fixture_path());
+    launch_at(step_test_fixture::fixture_path(), function)
+}
+
+/// Launches the executable at `path` and runs to the entry of `function`.
+fn launch_at(path: &str, function: &str) -> Target {
+    let path = PathBuf::from(path);
     let mut target = Target::launch(&path, None, true, None).expect("failed to launch");
     target
         .set_function_breakpoint(function)
@@ -763,5 +768,73 @@ fn inlined_frames_name_both_the_inlined_call_and_the_function_holding_it() {
             ("nested_inline_scenario", None),
             ("main", None),
         ])
+    );
+}
+
+/// The name of each visible frame's own function, innermost first. An inlined
+/// frame gives the inlined function's name.
+fn frame_function_names(target: &Target) -> Vec<String> {
+    let dwarf = target
+        .state
+        .dwarf
+        .as_ref()
+        .expect("fixture should carry DWARF info");
+    target
+        .state
+        .stack
+        .frames()
+        .iter()
+        .map(|frame| {
+            dwarf
+                .die_at(frame.function())
+                .expect("frame's function DIE should resolve")
+                .name()
+                .expect("frame's function should have a name")
+        })
+        .collect()
+}
+
+#[test]
+fn stack_unwinds_from_an_inlined_function_through_its_callers() {
+    // The breakpoint is on the inlined function itself, not on `pet_cat`.
+    let mut target = launch_step_fixture_at("scratch_ears");
+    let stop_pc = target.process.get_pc().expect("failed to get pc");
+    let expected = ["scratch_ears", "pet_cat", "find_happiness", "main"];
+    // The stop is on the first instruction of `scratch_ears`, so its frame
+    // starts out hidden.
+    assert_eq!(frame_function_names(&target), expected[1..]);
+
+    // The first step reveals the inlined frame without moving the PC.
+    target.step_in().expect("step_in into scratch_ears failed");
+    assert_eq!(target.process.get_pc().unwrap(), stop_pc);
+    assert_eq!(frame_function_names(&target), expected);
+
+    // Now run one instruction, so the stack is unwound again from a PC inside
+    // the body of `scratch_ears`. This is not a second `step_in`, because that
+    // ends in `puts@plt`, where there are no frames. See the ignored test
+    // `step_in_on_a_line_that_only_calls_code_without_debug_info_stays_in_source`.
+    target
+        .process
+        .step_instruction()
+        .expect("step_instruction failed");
+    assert_ne!(target.process.get_pc().unwrap(), stop_pc);
+    assert_eq!(frame_function_names(&target), expected);
+}
+
+/// `scratch_ears` is inlined into `pet_cat`, which is inlined into
+/// `find_happiness`.
+#[test]
+fn stack_unwinds_through_nested_inlined_functions() {
+    let mut target = launch_at(nested_inline_fixture::fixture_path(), "scratch_ears");
+    let stop_pc = target.process.get_pc().expect("failed to get pc");
+    // `pet_cat` and `scratch_ears` both begin at the PC, so both are hidden
+    // at first. Each step in reveals one of them without moving the PC.
+    target.step_in().expect("step_in into pet_cat failed");
+    target.step_in().expect("step_in into scratch_ears failed");
+    assert_eq!(target.process.get_pc().unwrap(), stop_pc);
+    // Compare the whole list, so that a missing frame fails the test too.
+    assert_eq!(
+        frame_function_names(&target),
+        ["scratch_ears", "pet_cat", "find_happiness", "main"]
     );
 }

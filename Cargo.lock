@@ -589,6 +589,7 @@ dependencies = [
  "extended",
  "libc",
  "memmap",
+ "nested_inline_fixture",
  "nix 0.30.1",
  "no_debug_fixture",
  "num_enum",
@@ -657,6 +658,13 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "nested_inline_fixture"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
