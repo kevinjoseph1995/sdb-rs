@@ -2301,7 +2301,9 @@ impl<'l, 'elf> Iterator for LineTableIterator<'l, 'elf> {
 /// instruction range is an offset into the section.
 fn parse_cie(cursor: &mut Cursor<'_>) -> Result<CommonInformationEntry> {
     let start = cursor.position();
-    let length = cursor.read_u32()? + 4u32;
+    // Widened first: the field does not count itself, and a length near 2^32
+    // overflows it. The range check below rejects one that long.
+    let length = cursor.read_u32()? as usize + 4;
     // In `.eh_frame` the CIE id is always 0; `.debug_frame` uses 0xffffffff.
     // A CIE is only ever reached by following an FDE's CIE pointer backwards,
     // so a nonzero value here means that pointer did not land on a CIE.
@@ -2377,7 +2379,7 @@ fn parse_cie(cursor: &mut Cursor<'_>) -> Result<CommonInformationEntry> {
         }
     }
     // The instructions span from the end of the augmentation data to the end of the CIE.
-    let instructions = cursor.position()..start + length as usize;
+    let instructions = cursor.position()..start + length;
     if instructions.start > instructions.end || instructions.end > cursor.len() {
         return Err(anyhow!("CIE instructions extend past .eh_frame"));
     }
@@ -2521,6 +2523,15 @@ impl CallFrameInformation {
         pc: FileAddress<'elf>,
         regs: &mut Registers,
     ) -> Result<Registers> {
+        let context = self.unwind_context_at(pc)?;
+        execute_unwind_rules(&context, regs, proc)
+    }
+
+    /// Builds the row of the unwind table that applies at `pc`. This is the
+    /// half of unwinding that only reads `.eh_frame`, so unlike
+    /// [`execute_unwind_rules`] it runs without a live process, which is what
+    /// the `cfi_*` fuzz targets need.
+    fn unwind_context_at<'elf>(&self, pc: FileAddress<'elf>) -> Result<UnwindContext<'elf>> {
         let elf = pc.elf_handle;
         let fde = self
             .fde_at(elf, pc)?
@@ -2541,7 +2552,7 @@ impl CallFrameInformation {
         while !context.cursor.is_at_end() && context.location <= pc {
             execute_cfi_instruction(elf, &fde, &mut context)?;
         }
-        execute_unwind_rules(&context, regs, proc)
+        Ok(context)
     }
 }
 
@@ -2735,9 +2746,12 @@ impl<'elf> UnwindContext<'elf> {
         }
     }
 
+    /// The sum wraps like the product: a malformed alignment factor can send
+    /// the location past the end of the address space, and the caller's
+    /// `location <= pc` check still ends the walk.
     fn advance_location(&mut self, delta: u64, code_alignment_factor: u64) {
         let offset = delta.wrapping_mul(code_alignment_factor);
-        self.location = self.location + offset as usize;
+        self.location.address = self.location.address.wrapping_add(offset as usize);
     }
 
     /// Resets the rule for `register` to the one the CIE gave it.
@@ -3046,6 +3060,65 @@ pub mod fuzz_api {
 
     pub fn parse_abbrev_table(section: &[u8], offset: usize) -> Result<usize> {
         super::parse_abbrev_table_from_section(section, offset).map(|table| table.len())
+    }
+
+    /// Loads `path` as an ELF and exercises the stack unwinder's `.eh_frame`
+    /// half: the `.eh_frame_hdr` index, every record in `.eh_frame`, and the
+    /// CFI interpreter. Records are parsed where they lie, so a broken index
+    /// does not hide the rest of the section.
+    ///
+    /// Stops before `execute_unwind_rules`, which reads the inferior's stack.
+    /// Returns the number of rules built, so the work is not optimized away.
+    pub fn walk_cfi(path: &std::path::Path) -> Result<usize> {
+        use super::{CallFrameInformation, Cursor, FileAddress, eh_frame_section};
+
+        // A length field and the CIE id or pointer after it.
+        const RECORD_HEADER_SIZE: usize = 8;
+        // A corrupt length can leave a long run of tiny records.
+        const MAX_RECORDS: usize = 2048;
+
+        let elf = crate::elf::Elf::new(path)?;
+        let cfi = CallFrameInformation::new(&elf)?;
+        let eh_frame = eh_frame_section(&elf)?;
+
+        let mut rules = 0usize;
+        let mut offset = 0usize;
+        for _ in 0..MAX_RECORDS {
+            let Some(header) = eh_frame.get(offset..offset + RECORD_HEADER_SIZE) else {
+                break;
+            };
+            let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+            // A zero length terminates the section.
+            if length == 0 {
+                break;
+            }
+            let mut cursor = Cursor::new(eh_frame);
+            cursor.increment_cursor_by(offset);
+            // Zero where an FDE holds its CIE pointer marks a CIE. Parsing it
+            // here covers one that no FDE refers to.
+            if header[4..] == [0, 0, 0, 0] {
+                let _ = super::parse_cie(&mut cursor);
+            } else if let Ok(fde) = super::parse_fde(&cfi, &elf, &mut cursor) {
+                let start = fde.initial_location.address;
+                let range = fde.address_range as usize;
+                // Either end of the FDE's range, a point inside, and one
+                // address on each side of it.
+                let probes = [
+                    start.wrapping_sub(1),
+                    start,
+                    start.wrapping_add(range / 2),
+                    start.wrapping_add(range.saturating_sub(1)),
+                    start.wrapping_add(range),
+                ];
+                for probe in probes {
+                    if let Ok(context) = cfi.unwind_context_at(FileAddress::new(&elf, probe)) {
+                        rules += context.register_rules.len();
+                    }
+                }
+            }
+            offset = offset.saturating_add(length + 4);
+        }
+        Ok(rules)
     }
 
     /// Loads `path` as an ELF and walks everything the parser exposes: every
@@ -3667,5 +3740,28 @@ mod tests {
             .expect("should find an FDE for main");
         assert!(Rc::ptr_eq(&fde.cie, &again.cie));
         assert_eq!(dwarf.cfi.cie_cache.borrow().len(), 1);
+    }
+
+    /// Found by `cfi_eh_frame`: adding the field's own 4 bytes used to
+    /// overflow before the range check could reject the length.
+    #[test]
+    fn parse_cie_rejects_a_length_that_fills_its_own_field() {
+        // Length, CIE id, version 1, empty augmentation, the two alignment
+        // factors, and the return address register, which has to be 16.
+        let mut section = u32::MAX.to_le_bytes().to_vec();
+        section.extend_from_slice(&0u32.to_le_bytes());
+        section.extend_from_slice(&[1, 0, 1, 0x78, 16]);
+        assert!(parse_cie(&mut Cursor::new(&section)).is_err());
+    }
+
+    /// Found by `cfi_instructions`: a `DW_CFA_advance_loc` scaled by an
+    /// alignment factor out of a malformed CIE used to overflow the location.
+    #[test]
+    fn advance_location_wraps_past_the_end_of_the_address_space() {
+        let (elf, _dwarf) = load_cfi_fixture();
+        let mut context = UnwindContext::new(&elf, Cursor::new(&[]));
+        context.location = FileAddress::new(&elf, usize::MAX);
+        context.advance_location(2, 4);
+        assert_eq!(context.location.address, 7);
     }
 }

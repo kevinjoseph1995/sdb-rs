@@ -56,3 +56,17 @@ path = "fuzz_targets/dwarf_full.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cfi_eh_frame"
+path = "fuzz_targets/cfi_eh_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cfi_instructions"
+path = "fuzz_targets/cfi_instructions.rs"
+test = false
+doc = false
+bench = false
